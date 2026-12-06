@@ -50,7 +50,7 @@ Generate secrets instead of copying the placeholders. For example:
 openssl rand -hex 32
 ```
 
-Use one generated value for `POSTGRES_PASSWORD` and a separate generated value for the privileged `API_ACCESS_TOKEN`. Do not give the privileged token to ordinary users. For scoped users, set `API_ACCESS_TOKENS` to a JSON object mapping each long random token to a user ID or an object such as `{"user_id":"alice","role":"operator"}`; reserve `role=admin` for trusted administrators. Do not give the privileged token to ordinary users. For scoped users, set `API_ACCESS_TOKENS` to a JSON object mapping each long random token to a user ID (operator role) or an object such as `{"user_id":"alice","role":"operator"}`; reserve `role=admin` for trusted administrators. Rotate/revoke tokens by updating deployment secrets and restarting the service. Set `CORS_ORIGINS` to the exact browser origins that need access; do not use a wildcard. The Streamlit UI receives `API_ACCESS_TOKEN` as `BACKEND_API_TOKEN` through Compose. Provider API keys can be entered at runtime in the UI or supplied through the environment. Keep `ALLOW_OFFLINE_MODE=false` outside isolated local tests; otherwise deterministic mock intent parsing could execute demo database operations without a real provider credential.
+Use one generated value for `POSTGRES_PASSWORD` and a separate generated value for the privileged `API_ACCESS_TOKEN`. Do not give the privileged token to ordinary users. For scoped users, set `API_ACCESS_TOKENS` to a JSON object mapping each long random token to a user ID (operator role) or an object such as `{"user_id":"alice","role":"operator"}`; reserve `role=admin` for trusted administrators. Rotate/revoke tokens by updating deployment secrets and restarting the service. Set `CORS_ORIGINS` to the exact browser origins that need access; do not use a wildcard. The Streamlit UI receives `API_ACCESS_TOKEN` as `BACKEND_API_TOKEN` through Compose. Provider API keys can be entered at runtime in the UI or supplied through the environment. Keep `ALLOW_OFFLINE_MODE=false` outside isolated local tests; otherwise deterministic mock intent parsing could execute demo database operations without a real provider credential.
 
 ### Launch and verify
 
@@ -63,16 +63,40 @@ docker compose -f docker-compose.prod.yml logs --tail=100 web ui
 
 The backend and UI define health checks. Confirm both report healthy before routing external traffic. The API liveness endpoint is `/health`; `/ready` checks database connectivity.
 
+### Runtime settings
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LOG_LEVEL` | `INFO` | Application log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). Logs go to stdout; failures are logged with tracebacks, and SQL parameter values are hidden from error messages. |
+| `LLM_TIMEOUT_SECONDS` | `30` | Timeout for each provider chat/embedding call. A knowledge query can make several calls, so keep client timeouts above this value. |
+| `LLM_MAX_RETRIES` | `1` | Provider client retries per call. |
+| `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | `5` / `10` | SQLAlchemy connection pool (PostgreSQL). Connections are validated before use. |
+| `CHECKPOINT_POOL_MAX_SIZE` | `4` | Connection pool for LangGraph checkpoints. Broken connections (for example after a PostgreSQL restart) are replaced automatically. |
+
+Container logs are rotated by the production Compose file (10 MB x 5 files per service). The application image runs as an unprivileged user (UID 10001).
+
+### Dependencies
+
+`requirements.txt` is a fully pinned lock generated from `requirements.in`. To upgrade, edit `requirements.in` and regenerate:
+
+```bash
+uv pip compile requirements.in --universal --python-version 3.11 -o requirements.txt
+```
+
+Run the test suite against SQLite and PostgreSQL before deploying an upgraded lock.
+
 ## 3. Reverse proxy and HTTPS
 
-Do not expose ports 8080 or 8501 directly to the public internet. The Compose file binds both to loopback for a reverse proxy. Configure Caddy or Nginx to terminate HTTPS and proxy to `127.0.0.1:8501` for Streamlit. If exposing the API on a separate host, proxy to `127.0.0.1:8080` and set `CORS_ORIGINS` to the exact browser origin(s) that will call it.
+Do not expose ports 8080 or 8501 directly to the public internet. The Compose file binds both to loopback for a reverse proxy. Configure Caddy or Nginx to terminate HTTPS and proxy to `127.0.0.1:8501` for Streamlit; the proxy must allow WebSocket upgrades, which Streamlit requires. If exposing the API on a separate host, proxy to `127.0.0.1:8080` and set `CORS_ORIGINS` to the exact browser origin(s) that will call it.
 
 ## 4. Before any real-world deployment
 
-- Implement per-user authentication and authorization; scope each task and approval to its owner/role.
+Already in place: scoped bearer tokens with per-task ownership, Alembic migrations, request-level idempotency keys, pooled and self-healing database connections, bounded provider calls, structured failure logging, and health/readiness probes. Still required before handling real data:
+
+- Replace manually managed bearer tokens with an identity provider (OIDC/SSO) if multiple organisations or many users need access.
 - Move provider credentials to a proper secrets manager and replace process-local key storage.
-- Add schema migrations, backups/restore drills, retention rules, and monitoring.
-- Make mutation tools idempotent and define recovery behavior for ambiguous database/remote side effects.
+- Set up database backups with tested restore drills, retention rules, and monitoring/alerting on the health endpoints and error logs.
+- Define recovery procedures for tasks left in `APPROVAL_IN_PROGRESS` or `FAILED` after an ambiguous failure; mutation tools themselves are not idempotent below the request-level key.
 - Expand adversarial security tests and RAG evaluation datasets; verify groundedness and refusal behavior against a reviewed test set.
 - Review data retention and PII handling before using real customer information.
 - Run dependency/security scans and load tests on the exact deployment image.

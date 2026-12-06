@@ -11,3 +11,8 @@ venv/
 env/
 .idea/
 .vscode/
+test.db
+test.db-shm
+test.db-wal
+.github/
+.devcontainer/

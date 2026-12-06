@@ -1,5 +1,18 @@
+import logging
+from contextlib import asynccontextmanager
+
+from app.config import settings
+
+_log_level = logging.getLevelName(settings.LOG_LEVEL.strip().upper())
+logging.basicConfig(
+    level=_log_level if isinstance(_log_level, int) else logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger("app")
+
 from fastapi import FastAPI, Request
 from app.api.routes import router
+from app.agent.graph import close_checkpointer
 from app.database import engine
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse, JSONResponse
@@ -7,7 +20,6 @@ from fastapi.openapi.utils import get_openapi
 import os
 import secrets
 import json
-from app.config import settings
 from sqlalchemy import text
 
 # pgvector is available in PostgreSQL deployments, while SQLite is used by tests.
@@ -17,9 +29,23 @@ if engine.dialect.name == "postgresql":
 
 # Demo fixtures are seeded explicitly by local/dev scripts, never during API startup.
 
+if settings.ALLOW_OFFLINE_MODE:
+    logger.warning(
+        "ALLOW_OFFLINE_MODE is enabled: requests without a provider key use deterministic "
+        "mock intent parsing that can still execute database tools. Use only with demo data."
+    )
+
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="AI Operations Automation Agent", version="1.0.0")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    yield
+    close_checkpointer()
+    engine.dispose()
+
+
+app = FastAPI(title="AI Operations Automation Agent", version="1.0.0", lifespan=lifespan)
 
 
 def custom_openapi():
@@ -119,7 +145,7 @@ app.add_middleware(
     allow_origins=[origin.strip() for origin in settings.CORS_ORIGINS.split(",") if origin.strip()],
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
 )
 
 app.include_router(router)

@@ -114,17 +114,23 @@ ai-operations-agent/
 │   │   ├── orders.py              # Order status verification tool
 │   │   └── tickets.py             # Support ticket creation tool
 │   ├── config.py                  # Pydantic Settings & environment config
-│   ├── database.py                # Database connection & session factory
-│   └── main.py                    # FastAPI application entrypoint
+│   ├── database.py                # Database connection pool & session factory
+│   └── main.py                    # FastAPI entrypoint, auth middleware, logging
+├── alembic/                       # Versioned schema migrations
+├── frontend/                      # Static dashboard served at /app
 ├── scripts/
-│   ├── run_evals.py               # Automated evaluation benchmark harness
-│   └── seed_database.py           # Database initialisation & vector seeding
+│   ├── backfill_embeddings.py     # Embed knowledge articles seeded without vectors
+│   ├── run_evals.py               # Deterministic smoke evaluation harness
+│   └── seed_database.py           # Demo data seeding (development only)
 ├── tests/
 │   └── test_api.py                # API integration test suite
-├── Dockerfile                     # Container definition for API and UI
-├── docker-compose.yml             # 3-tier orchestration (db, web, ui)
-├── requirements.txt               # Python dependencies
+├── Dockerfile                     # Container image for API and UI (non-root)
+├── docker-compose.yml             # Local development stack (db, web, ui)
+├── docker-compose.prod.yml        # Production stack (internal network, health checks, log rotation)
+├── requirements.in                # Direct dependencies
+├── requirements.txt               # Fully pinned lock generated from requirements.in
 ├── streamlit_app.py               # Python Streamlit frontend
+├── DEPLOYMENT.md                  # Deployment, security, and runtime settings guide
 ├── .env.example                   # Environment configuration template
 └── README.md                      # Project documentation
 ```
@@ -187,7 +193,7 @@ Send `Authorization: Bearer <API_ACCESS_TOKEN>` with operational API requests. `
 |---|---|---|
 | `POST` | `/validate_provider` | Tests and verifies provider credentials (Groq/OpenAI) and returns active model ID. |
 | `POST` | `/tasks` | Submits an operational request and synchronously runs the LangGraph state machine. |
-| `GET` | `/tasks` | Lists all historical tasks with execution status and detected intents. |
+| `GET` | `/tasks` | Lists tasks newest first with status and intent. Paginated with `limit` (1-500, default 100) and `offset`. |
 | `GET` | `/tasks/{id}` | Fetches full state, parameters, results, and approval status for a task. |
 | `GET` | `/tasks/{id}/logs` | Retrieves granular audit trail logs for all execution stages. |
 | `POST` | `/tasks/{id}/approve` | Approves a task paused in `WAITING_FOR_APPROVAL` and resumes execution. |
@@ -212,7 +218,7 @@ Try these commands directly in the Streamlit UI or via `curl`:
 ---
 
 ## License
-MIT License. This is a portfolio/demo project, not a production-ready system. Authentication currently uses a shared bearer token; it does not implement per-user authorization or a secrets-management service.
+MIT License. Authentication uses manually managed bearer tokens (shared admin token plus optional scoped per-user tokens); there is no SSO integration or secrets-management service. See [DEPLOYMENT.md](DEPLOYMENT.md) for runtime settings and the requirements that remain before handling real customer data.
 
 
 ## Operational safety notes
@@ -223,4 +229,5 @@ MIT License. This is a portfolio/demo project, not a production-ready system. Au
 - **Authentication boundary:** configure `API_ACCESS_TOKENS` as a JSON object mapping long random bearer tokens to user IDs or identity objects such as `{"user_id":"alice","role":"operator"}`. In this mode, task history, logs, approvals, and rejection are scoped to the creating user; the database explorer requires an identity with `role="admin"`. `API_ACCESS_TOKEN` remains a privileged compatibility/admin token for the built-in UI—do not distribute it to ordinary users. Tokens are manually managed in deployment secrets; this is not an OIDC/SSO integration, and shared operational customer records are not tenant-isolated. Keep the service behind a private network/reverse proxy.
 - **Notifications are simulated:** records are marked `SIMULATED`; the app does not send email/SMS until a delivery provider is configured.
 - **Semantic retrieval backfill:** after configuring `OPENAI_API_KEY`, run `python scripts/backfill_embeddings.py` to embed existing knowledge articles that were seeded without vectors. This makes API calls and can incur cost. Run retrieval evaluations after backfill.
+- **Reliability controls:** provider calls are bounded by `LLM_TIMEOUT_SECONDS`/`LLM_MAX_RETRIES`; database and checkpoint connections are pooled and replaced after a PostgreSQL restart; if the workflow raises unexpectedly, the task is marked `FAILED` (with a pointer to the audit log) instead of being left in progress, and the error is logged with a traceback. Dependencies are pinned in `requirements.txt`; edit `requirements.in` and regenerate with `uv pip compile requirements.in --universal --python-version 3.11 -o requirements.txt`.
 - **Evaluation scope:** `scripts/run_evals.py` is an offline smoke suite, not a statistically meaningful quality benchmark or production certification. CI does not verify live provider credentials, real email/SMS delivery, multi-worker recovery, or deployment hardening.

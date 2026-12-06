@@ -1,5 +1,5 @@
 import os
-import time
+import uuid
 import requests
 import streamlit as st
 import pandas as pd
@@ -25,6 +25,9 @@ except Exception:
 BACKEND_URL = (os.getenv("BACKEND_URL") or cloud_secret_url or "http://localhost:8080").rstrip("/")
 BACKEND_API_TOKEN = os.getenv("BACKEND_API_TOKEN") or os.getenv("API_ACCESS_TOKEN") or cloud_secret_token or ""
 API_CLIENT = requests.Session()
+# Agent runs are synchronous and may make several provider calls (intent, grading,
+# rewrite, answer), each bounded server-side by LLM_TIMEOUT_SECONDS.
+REQUEST_TIMEOUT_SECONDS = float(os.getenv("BACKEND_REQUEST_TIMEOUT_SECONDS", "120"))
 if BACKEND_API_TOKEN:
     API_CLIENT.headers.update({"Authorization": f"Bearer {BACKEND_API_TOKEN}"})
 
@@ -41,6 +44,10 @@ if "current_task" not in st.session_state:
     st.session_state.current_task = None
 if "input_text" not in st.session_state:
     st.session_state.input_text = "Check the status of order 5003"
+if "pending_idempotency" not in st.session_state:
+    # ((provider, request text), key): reused when the same request is retried after a lost
+    # response so the backend returns the original task instead of re-executing it.
+    st.session_state.pending_idempotency = None
 
 # Topbar Header
 col_header_left, col_header_right = st.columns([3, 1])
@@ -72,7 +79,7 @@ with st.sidebar:
             value=st.session_state.api_key
         )
 
-        if st.button("Connect / Start Agent", use_container_width=True, type="primary"):
+        if st.button("Connect / Start Agent", width="stretch", type="primary"):
             if not api_key_input.strip():
                 st.error("Please enter a valid API key.")
             else:
@@ -102,7 +109,7 @@ with st.sidebar:
         st.markdown(f"**Active Model:** `{st.session_state.active_model}`")
         st.markdown("**Status:** `Ready to process requests`")
 
-        if st.button("Change Provider / Key", use_container_width=True):
+        if st.button("Change Provider / Key", width="stretch"):
             st.session_state.connected = False
             st.session_state.api_key = ""
             st.session_state.active_model = ""
@@ -129,16 +136,16 @@ with tab_agent:
 
     col1, col2, col3, col4 = st.columns(4)
     with col1:
-        if st.button("Check Order 5003", use_container_width=True):
+        if st.button("Check Order 5003", width="stretch"):
             st.session_state.input_text = "Check the status of order 5003"
     with col2:
-        if st.button("Critical Ticket (Approval)", use_container_width=True):
+        if st.button("Critical Ticket (Approval)", width="stretch"):
             st.session_state.input_text = "Create a critical support ticket for customer 101 because payment failed"
     with col3:
-        if st.button("Update Email", use_container_width=True):
+        if st.button("Update Email", width="stretch"):
             st.session_state.input_text = "Update email for customer 101 to newmail@example.com"
     with col4:
-        if st.button("Return Policy (RAG)", use_container_width=True):
+        if st.button("Return Policy (RAG)", width="stretch"):
             st.session_state.input_text = "What is the return policy for lost packages?"
 
     # Request Input Box
@@ -152,7 +159,7 @@ with tab_agent:
             placeholder="e.g. Check the status of order 5003"
         )
     with col_run:
-        run_btn = st.button("Run Agent →", type="primary", use_container_width=True)
+        run_btn = st.button("Run Agent →", type="primary", width="stretch")
 
     if run_btn and user_request.strip():
         if not st.session_state.connected:
@@ -160,14 +167,25 @@ with tab_agent:
         else:
             with st.spinner("Agent is analyzing request, validating rules, and executing workflow..."):
                 try:
+                    request_text = user_request.strip()
+                    request_fingerprint = (st.session_state.provider, request_text)
+                    pending = st.session_state.pending_idempotency
+                    if not pending or pending[0] != request_fingerprint:
+                        pending = (request_fingerprint, str(uuid.uuid4()))
+                        st.session_state.pending_idempotency = pending
                     payload = {
-                        "request": user_request.strip(),
-                        "user_request": user_request.strip(),
+                        "request": request_text,
                         "provider": st.session_state.provider,
                         "api_key": st.session_state.api_key
                     }
-                    resp = API_CLIENT.post(f"{BACKEND_URL}/tasks", json=payload, timeout=45)
+                    resp = API_CLIENT.post(
+                        f"{BACKEND_URL}/tasks",
+                        json=payload,
+                        headers={"Idempotency-Key": pending[1]},
+                        timeout=REQUEST_TIMEOUT_SECONDS,
+                    )
                     if resp.status_code == 200:
+                        st.session_state.pending_idempotency = None
                         st.session_state.current_task = resp.json()
                         st.toast("Task executed successfully.")
                     else:
@@ -225,12 +243,17 @@ with tab_agent:
             st.warning("⚠️ **Human Approval Required**: Critical operations are paused before database execution.")
             col_app, col_rej = st.columns(2)
             with col_app:
-                if st.button("Approve Critical Action", type="primary", use_container_width=True):
+                if st.button("Approve Critical Action", type="primary", width="stretch"):
                     with st.spinner("Processing approval..."):
-                        app_resp = API_CLIENT.post(
-                            f"{BACKEND_URL}/tasks/{task_id}/approve",
-                            json={"provider": st.session_state.provider, "api_key": st.session_state.api_key}
-                        )
+                        try:
+                            app_resp = API_CLIENT.post(
+                                f"{BACKEND_URL}/tasks/{task_id}/approve",
+                                json={"api_key": st.session_state.api_key},
+                                timeout=REQUEST_TIMEOUT_SECONDS,
+                            )
+                        except requests.RequestException as exc:
+                            st.error(f"Approval request did not complete ({type(exc).__name__}); refresh the task before retrying.")
+                            st.stop()
                         if app_resp.status_code == 200:
                             st.session_state.current_task = app_resp.json()
                             st.success("Action Approved and Executed.")
@@ -238,9 +261,16 @@ with tab_agent:
                         else:
                             st.error(f"Approval failed: {app_resp.text}")
             with col_rej:
-                if st.button("Reject Action", use_container_width=True):
+                if st.button("Reject Action", width="stretch"):
                     with st.spinner("Processing rejection..."):
-                        rej_resp = API_CLIENT.post(f"{BACKEND_URL}/tasks/{task_id}/reject")
+                        try:
+                            rej_resp = API_CLIENT.post(
+                                f"{BACKEND_URL}/tasks/{task_id}/reject",
+                                timeout=REQUEST_TIMEOUT_SECONDS,
+                            )
+                        except requests.RequestException as exc:
+                            st.error(f"Rejection request did not complete ({type(exc).__name__}); refresh the task before retrying.")
+                            st.stop()
                         if rej_resp.status_code == 200:
                             st.session_state.current_task = rej_resp.json()
                             st.info("Action Rejected.")
@@ -325,7 +355,7 @@ with tab_agent:
                             "Details": l.get("details") or "",
                             "Timestamp": l.get("created_at")
                         })
-                    st.dataframe(pd.DataFrame(log_data), use_container_width=True)
+                    st.dataframe(pd.DataFrame(log_data), width="stretch")
                 else:
                     st.write("No audit logs found for this task.")
             else:
@@ -345,7 +375,7 @@ with tab_data:
 
     col_db_head, col_db_refresh = st.columns([5, 1])
     with col_db_refresh:
-        refresh_db = st.button("↻ Refresh Database", use_container_width=True)
+        refresh_db = st.button("↻ Refresh Database", width="stretch")
 
     try:
         db_resp = API_CLIENT.get(f"{BACKEND_URL}/database", timeout=10)
@@ -376,14 +406,14 @@ with tab_data:
                 st.subheader("Orders (orders)")
                 orders_list = db_state.get("orders", [])
                 if orders_list:
-                    st.dataframe(pd.DataFrame(orders_list), use_container_width=True)
+                    st.dataframe(pd.DataFrame(orders_list), width="stretch")
                 else:
                     st.info("No orders found.")
 
                 st.subheader("Support Tickets (support_tickets)")
                 tickets_list = db_state.get("tickets", [])
                 if tickets_list:
-                    st.dataframe(pd.DataFrame(tickets_list), use_container_width=True)
+                    st.dataframe(pd.DataFrame(tickets_list), width="stretch")
                 else:
                     st.info("No support tickets found.")
 
@@ -391,14 +421,14 @@ with tab_data:
                 st.subheader("Customers (customers)")
                 customers_list = db_state.get("customers", [])
                 if customers_list:
-                    st.dataframe(pd.DataFrame(customers_list), use_container_width=True)
+                    st.dataframe(pd.DataFrame(customers_list), width="stretch")
                 else:
                     st.info("No customers found.")
 
                 st.subheader("Notifications (notifications)")
                 notifications_list = db_state.get("notifications", [])
                 if notifications_list:
-                    st.dataframe(pd.DataFrame(notifications_list), use_container_width=True)
+                    st.dataframe(pd.DataFrame(notifications_list), width="stretch")
                 else:
                     st.info("No notifications found.")
         else:
@@ -412,26 +442,25 @@ with tab_data:
 # ==========================================
 with tab_history:
     st.markdown("### Previous Agent Tasks")
-    st.caption("Complete history of operations processed by the agent.")
+    st.caption("The 100 most recent operations processed by the agent.")
 
     col_h_head, col_h_ref = st.columns([5, 1])
     with col_h_ref:
-        refresh_hist = st.button("↻ Refresh History", use_container_width=True)
+        refresh_hist = st.button("↻ Refresh History", width="stretch")
 
     try:
         tasks_resp = API_CLIENT.get(f"{BACKEND_URL}/tasks", timeout=10)
         if tasks_resp.status_code == 200:
             tasks_list = tasks_resp.json()
             if tasks_list:
-                df_tasks = pd.DataFrame(tasks_list)
                 # Rename columns for clarity
-                df_tasks.rename(columns={
+                df_tasks = pd.DataFrame(tasks_list).rename(columns={
                     "id": "Task ID",
                     "request": "User Request",
                     "intent": "Detected Intent",
                     "status": "Execution Status"
-                }, inplace=True)
-                st.dataframe(df_tasks, use_container_width=True)
+                })
+                st.dataframe(df_tasks, width="stretch")
             else:
                 st.info("No tasks recorded yet.")
         else:

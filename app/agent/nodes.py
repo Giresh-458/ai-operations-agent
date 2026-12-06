@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 from langchain_openai import ChatOpenAI
 from langchain_core.prompts import ChatPromptTemplate
@@ -13,6 +14,8 @@ from app.tools.orders import check_order_status
 from app.tools.customers import update_customer_email
 from app.tools.notifications import send_notification
 from langgraph.types import interrupt
+
+logger = logging.getLogger(__name__)
 
 # Credentials, raw requests, and sensitive extracted values are process-local and
 # never placed in checkpointed LangGraph state. This supports a single-process demo;
@@ -77,13 +80,17 @@ def get_llm(provider: str, api_key: str):
             model=settings.GROQ_MODEL,
             temperature=0,
             api_key=api_key or "mock_key",
-            base_url="https://api.groq.com/openai/v1"
+            base_url="https://api.groq.com/openai/v1",
+            timeout=settings.LLM_TIMEOUT_SECONDS,
+            max_retries=settings.LLM_MAX_RETRIES,
         )
     else:
         return ChatOpenAI(
             model=settings.OPENAI_MODEL,
             temperature=0,
-            api_key=api_key or settings.OPENAI_API_KEY or "mock_key"
+            api_key=api_key or settings.OPENAI_API_KEY or "mock_key",
+            timeout=settings.LLM_TIMEOUT_SECONDS,
+            max_retries=settings.LLM_MAX_RETRIES,
         )
 
 
@@ -198,6 +205,7 @@ Format instructions:
         update_task_status(db, task_id, "VALIDATING", intent=output.intent, parameters=safe_parameters)
         log_audit(db, task_id, "INTENT_DETECTED", "SUCCESS", json.dumps({"intent": output.intent}))
     except Exception as e:
+        logger.exception("Intent detection failed for task %s", task_id)
         log_audit(db, task_id, "INTENT_DETECTED", "FAILED", type(e).__name__)
         state["status"] = "FAILED"
         state["final_response"] = "The request could not be interpreted safely. Please retry with a clearer request."
@@ -291,6 +299,7 @@ def validate_request(state: AgentState) -> AgentState:
                     log_audit(db, task_id, "HUMAN_APPROVAL_REQUIRED", "SUCCESS")
             
     except Exception as e:
+        logger.exception("Request validation failed for task %s", task_id)
         log_audit(db, task_id, "VALIDATION_STARTED", "FAILED", type(e).__name__)
         state["status"] = "FAILED"
         state["validation_result"] = False
@@ -341,8 +350,13 @@ def select_tool(state: AgentState) -> AgentState:
         log_audit(db, task_id, "TOOL_SELECTED", "SUCCESS", state["intent"])
         state["selected_tool"] = state["intent"]
         update_task_status(db, task_id, "RUNNING")
-    except Exception as e:
-        pass
+    except Exception:
+        # Fail closed: never continue to execution without a recorded tool selection.
+        logger.exception("Tool selection failed for task %s", task_id)
+        db.rollback()
+        state["status"] = "FAILED"
+        state["selected_tool"] = None
+        state["final_response"] = "Tool selection failed. No operation was executed."
     finally:
         db.close()
     return state
@@ -379,6 +393,8 @@ def execute_tool(state: AgentState) -> AgentState:
         log_audit(db, task_id, "TOOL_EXECUTED", "SUCCESS", json.dumps(result))
     except Exception as e:
         # Keep internal database/provider details out of API responses and audit logs.
+        logger.warning("Tool %s failed for task %s: %s", tool, task_id, type(e).__name__, exc_info=True)
+        db.rollback()
         state["tool_result"] = {"error": "Operation failed. Verify the supplied IDs and try again."}
         log_audit(db, task_id, "TOOL_EXECUTED", "FAILED", type(e).__name__)
     finally:
@@ -390,8 +406,8 @@ def check_result(state: AgentState) -> AgentState:
     if state.get("status") == "FAILED" or not state.get("validation_result") or state.get("requires_human") == "WAITING":
         return state
         
-    result = state.get("tool_result", {})
-    if "error" in result:
+    result = state.get("tool_result")
+    if not isinstance(result, dict) or "error" in result:
         state["status"] = "ERROR"
     else:
         state["status"] = "COMPLETED"
@@ -440,7 +456,7 @@ def final_response(state: AgentState) -> AgentState:
             )
             update_task_status(db, task_id, "FAILED", result={"message": state["final_response"]})
         elif state.get("status") == "COMPLETED":
-            result = state.get("tool_result", {})
+            result = state.get("tool_result") or {}
             if state.get("intent") == "CHECK_ORDER":
                 state["final_response"] = f"Order {result.get('order_id')} is {result.get('status')}."
             elif state.get("intent") == "CREATE_TICKET":
@@ -455,7 +471,7 @@ def final_response(state: AgentState) -> AgentState:
             log_audit(db, task_id, "TASK_COMPLETED", "SUCCESS")
         elif state.get("status") in ("FAILED", "ERROR"):
             state["status"] = "FAILED"
-            error = state.get("tool_result", {}).get("error", "")
+            error = (state.get("tool_result") or {}).get("error", "")
             state["final_response"] = "Task failed to complete. " + str(error)
             update_task_status(db, task_id, "FAILED", result={"error": state["final_response"]})
             log_audit(db, task_id, "TASK_FAILED", "FAILED")
@@ -498,7 +514,11 @@ def retrieve_docs(state: AgentState) -> AgentState:
             for article in existing_articles
         )
         if engine.dialect.name == "postgresql" and is_valid_key(embedding_key) and has_real_embeddings:
-            embeddings = OpenAIEmbeddings(api_key=embedding_key, max_retries=1)
+            embeddings = OpenAIEmbeddings(
+                api_key=embedding_key,
+                max_retries=settings.LLM_MAX_RETRIES,
+                request_timeout=settings.LLM_TIMEOUT_SECONDS,
+            )
             vector = embeddings.embed_query(query)
             articles = db.query(KnowledgeArticle).filter(
                 KnowledgeArticle.embedding.is_not(None)
@@ -517,6 +537,8 @@ def retrieve_docs(state: AgentState) -> AgentState:
         state["documents"] = docs
         log_audit(db, task_id, "RAG_RETRIEVE", "SUCCESS", json.dumps([d["title"] for d in docs]))
     except Exception as e:
+        logger.exception("Knowledge retrieval failed for task %s", task_id)
+        db.rollback()
         log_audit(db, task_id, "RAG_RETRIEVE", "FAILED", type(e).__name__)
         state["documents"] = []
     finally:
@@ -564,6 +586,7 @@ def grade_docs(state: AgentState) -> AgentState:
         state["is_relevant"] = bool(relevant_docs)
         log_audit(db, task_id, "RAG_GRADE", "SUCCESS", f"Relevant documents: {len(relevant_docs)}")
     except Exception:
+        logger.exception("Relevance grading failed for task %s", task_id)
         log_audit(db, task_id, "RAG_GRADE", "FAILED", "Relevance grading failed")
         state["documents"] = []
         state["is_relevant"] = False
@@ -598,6 +621,7 @@ def rewrite_query(state: AgentState) -> AgentState:
         state["retry_count"] += 1
         log_audit(db, task_id, "RAG_REWRITE", "SUCCESS", "Query rewritten; text redacted")
     except Exception:
+        logger.exception("Query rewrite failed for task %s", task_id)
         state["retry_count"] = state.get("retry_count", 0) + 1
         log_audit(db, task_id, "RAG_REWRITE", "FAILED", "Query rewrite failed")
     finally:
@@ -642,6 +666,7 @@ def generate_answer(state: AgentState) -> AgentState:
         update_task_status(db, task_id, "COMPLETED", result={"message": state["final_response"]})
         log_audit(db, task_id, "RAG_GENERATE", "SUCCESS")
     except Exception:
+        logger.exception("Answer generation failed for task %s", task_id)
         log_audit(db, task_id, "RAG_GENERATE", "FAILED", "Answer generation failed")
         state["status"] = "FAILED"
         state["final_response"] = "The knowledge answer could not be generated safely. Please try again later."
@@ -680,6 +705,7 @@ def guardrail_check(state: AgentState) -> AgentState:
         log_audit(db, task_id, "GUARDRAIL_CHECK", "SUCCESS", "Request is safe")
     except Exception as e:
         # Fail closed: do not execute downstream tools if validation itself fails.
+        logger.exception("Guardrail evaluation failed for task %s", task_id)
         log_audit(db, task_id, "GUARDRAIL_CHECK", "ERROR", "Guardrail evaluation failed")
         state["is_safe"] = False
         state["status"] = "FAILED"

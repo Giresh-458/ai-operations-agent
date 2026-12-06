@@ -420,3 +420,107 @@ def test_scoped_api_tokens_enforce_task_ownership(monkeypatch):
     assert user_b.post(f"/tasks/{task_id}/approve").status_code == 404
     assert all(row["id"] != task_id for row in user_b.get("/tasks").json())
     assert user_b.get("/database").status_code == 403
+
+
+def test_cors_preflight_allows_idempotency_key_header():
+    response = unauthenticated_client.options(
+        "/tasks",
+        headers={
+            "Origin": "http://localhost:8501",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization,content-type,idempotency-key",
+        },
+    )
+    assert response.status_code == 200
+    allowed = response.headers.get("access-control-allow-headers", "").lower()
+    assert "idempotency-key" in allowed
+
+
+def test_task_list_is_paginated():
+    for _ in range(3):
+        assert client.post("/tasks", json={"request": "Check order 5001"}).status_code == 200
+    all_tasks = client.get("/tasks", params={"limit": 500}).json()
+    first_page = client.get("/tasks", params={"limit": 2}).json()
+    second_page = client.get("/tasks", params={"limit": 2, "offset": 2}).json()
+    assert len(first_page) == 2
+    assert [row["id"] for row in first_page] == [row["id"] for row in all_tasks[:2]]
+    assert [row["id"] for row in second_page] == [row["id"] for row in all_tasks[2:4]]
+    assert client.get("/tasks", params={"limit": 0}).status_code == 422
+    assert client.get("/tasks", params={"limit": 501}).status_code == 422
+    assert client.get("/tasks", params={"offset": -1}).status_code == 422
+
+
+def test_workflow_exception_marks_task_failed_and_returns_500(monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("simulated checkpointer outage")
+
+    monkeypatch.setattr(routes.agent_app, "invoke", boom)
+    response = client.post(
+        "/tasks",
+        json={"request": "Check order 5001"},
+        headers={"Idempotency-Key": "workflow-failure-0001"},
+    )
+    assert response.status_code == 500
+    assert "simulated" not in response.text
+
+    db = SessionLocal()
+    try:
+        task = db.query(Task).order_by(Task.id.desc()).first()
+        assert task is not None
+        assert task.status == "FAILED"
+        assert "audit log" in task.result
+    finally:
+        db.close()
+
+    # A client retry with the same key must not re-run the ambiguous operation.
+    monkeypatch.undo()
+    retry = client.post(
+        "/tasks",
+        json={"request": "Check order 5001"},
+        headers={"Idempotency-Key": "workflow-failure-0001"},
+    )
+    assert retry.status_code == 200
+    assert retry.json()["status"] == "FAILED"
+
+
+def test_select_tool_failure_fails_closed(monkeypatch):
+    import app.agent.nodes as nodes
+
+    def failing_audit(*args, **kwargs):
+        raise RuntimeError("simulated database failure")
+
+    monkeypatch.setattr(nodes, "log_audit", failing_audit)
+    state = {
+        "task_id": 1,
+        "intent": "CREATE_TICKET",
+        "parameters": {"customer_id": 101, "issue": "x", "priority": "LOW"},
+        "validation_result": True,
+        "status": "PENDING",
+        "retry_count": 0,
+    }
+    state = nodes.select_tool(state)
+    assert state["status"] == "FAILED"
+    assert state["selected_tool"] is None
+    assert "No operation was executed" in state["final_response"]
+    # Downstream nodes must short-circuit without touching any tool.
+    assert nodes.execute_tool(state).get("tool_result") is None
+    assert nodes.check_result(state)["status"] == "FAILED"
+
+
+def test_check_result_treats_missing_tool_result_as_error():
+    import app.agent.nodes as nodes
+
+    state = {"task_id": 1, "validation_result": True, "status": "RUNNING", "tool_result": None}
+    assert nodes.check_result(state)["status"] == "ERROR"
+
+
+def test_provider_clients_and_database_engine_are_bounded():
+    import app.agent.nodes as nodes
+    from app.database import engine as db_engine
+
+    for provider in ("OpenAI", "Groq"):
+        llm = nodes.get_llm(provider, "unit-test-key")
+        assert llm.request_timeout == settings.LLM_TIMEOUT_SECONDS
+        assert llm.max_retries == settings.LLM_MAX_RETRIES
+    assert db_engine.pool._pre_ping is True
+    assert db_engine.hide_parameters is True

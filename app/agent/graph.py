@@ -17,18 +17,41 @@ from app.agent.nodes import (
     guardrail_check
 )
 
+_checkpoint_pool = None
+
+
 def _create_checkpointer():
     """Use PostgreSQL-backed checkpoints in deployments and memory in tests."""
+    global _checkpoint_pool
     if settings.DATABASE_URL.startswith(("postgresql://", "postgresql+psycopg2://")):
-        import psycopg
+        from psycopg.rows import dict_row
+        from psycopg_pool import ConnectionPool
         from langgraph.checkpoint.postgres import PostgresSaver
         connection_url = settings.DATABASE_URL.replace("postgresql+psycopg2://", "postgresql://", 1)
-        connection = psycopg.connect(connection_url, autocommit=True)
-        checkpointer = PostgresSaver(connection)
+        # A pool (rather than one long-lived connection) replaces connections that
+        # break when PostgreSQL restarts; check_connection validates each checkout.
+        # The connection kwargs match PostgresSaver.from_conn_string.
+        _checkpoint_pool = ConnectionPool(
+            connection_url,
+            min_size=1,
+            max_size=settings.CHECKPOINT_POOL_MAX_SIZE,
+            kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+            check=ConnectionPool.check_connection,
+            name="langgraph-checkpointer",
+            open=True,
+        )
+        checkpointer = PostgresSaver(_checkpoint_pool)
         checkpointer.setup()
         return checkpointer
     from langgraph.checkpoint.memory import MemorySaver
     return MemorySaver()
+
+
+def close_checkpointer() -> None:
+    """Release checkpointer connections during application shutdown."""
+    if _checkpoint_pool is not None and not _checkpoint_pool.closed:
+        _checkpoint_pool.close()
+
 
 _checkpointer = _create_checkpointer()
 

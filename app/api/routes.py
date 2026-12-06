@@ -1,6 +1,7 @@
 import json
+import logging
 import re
-from fastapi import APIRouter, Depends, HTTPException, Header, Request
+from fastapi import APIRouter, Depends, HTTPException, Header, Query, Request
 from langgraph.types import Command
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
@@ -14,6 +15,12 @@ from app.agent.nodes import log_audit, set_runtime_api_key, clear_runtime_api_ke
 from app.config import settings
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+
+# Statuses a failed graph run must not overwrite: the outcome is already recorded.
+# WAITING_FOR_APPROVAL is deliberately absent: a successful pause returns normally,
+# so an exception means the approval checkpoint may not exist and must not be offered.
+_SETTLED_STATUSES = {"COMPLETED", "FAILED", "REJECTED"}
 
 
 def _assert_task_access(db: Session, task_id: int, request: Request) -> None:
@@ -50,25 +57,6 @@ def _redact_sensitive_text(value: str) -> str:
     )
     value = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "[REDACTED_EMAIL]", value)
     return value
-
-def run_agent(task_id: int, request_text: str):
-    state: AgentState = {
-        "task_id": task_id,
-        "user_request": request_text,
-        "intent": None,
-        "parameters": None,
-        "validation_result": None,
-        "validation_message": None,
-        "selected_tool": None,
-        "tool_result": None,
-        "status": "PENDING",
-        "retry_count": 0,
-        "requires_human": None,
-        "final_response": None
-    }
-    # This invoke is synchronous, so it will block. 
-    # For a real background task, it's fine.
-    agent_app.invoke(state, config={"configurable": {"thread_id": str(task_id)}})
 
 @router.get("/health")
 def health_check():
@@ -214,6 +202,24 @@ def create_task(req: TaskRequest, request: Request, db: Session = Depends(get_db
         result_state = agent_app.invoke(
             state, config={"configurable": {"thread_id": str(task.id)}}
         )
+    except Exception as exc:
+        logger.exception("Agent workflow failed for task %s", task.id)
+        db.rollback()
+        db.expire_all()
+        failed_task = db.query(Task).filter(Task.id == task.id).first()
+        if failed_task is not None and failed_task.status not in _SETTLED_STATUSES:
+            # A tool may already have committed before the failure, so do not
+            # claim that nothing happened; direct the operator to the audit log.
+            failed_task.status = "FAILED"
+            failed_task.result = json.dumps({
+                "message": "Task processing failed unexpectedly. Inspect the audit log before retrying; "
+                           "an operation may already have been applied."
+            })
+            db.commit()
+        raise HTTPException(
+            status_code=500,
+            detail="Task processing failed; inspect task status and audit log.",
+        ) from exc
     finally:
         clear_runtime_api_key(task.id)
         clear_runtime_request(task.id)
@@ -245,11 +251,16 @@ def create_task(req: TaskRequest, request: Request, db: Session = Depends(get_db
     )
 
 @router.get("/tasks", response_model=list[TaskListResponse])
-def get_tasks(request: Request, db: Session = Depends(get_db)):
+def get_tasks(
+    request: Request,
+    db: Session = Depends(get_db),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+):
     query = db.query(Task)
     if getattr(request.state, "enforce_task_ownership", False):
         query = query.join(TaskOwner, TaskOwner.task_id == Task.id).filter(TaskOwner.owner_id == request.state.actor_id)
-    tasks = query.order_by(Task.id.desc()).all()
+    tasks = query.order_by(Task.id.desc()).offset(offset).limit(limit).all()
     return [TaskListResponse(id=t.id, request=t.user_request, intent=t.intent, status=t.status) for t in tasks]
 
 @router.get("/tasks/{task_id}", response_model=TaskResponse)
@@ -318,6 +329,8 @@ def approve_task(task_id: int, request: Request, req: ApprovalRequest | None = N
             config={"configurable": {"thread_id": str(task_id)}},
         )
     except Exception as exc:
+        logger.exception("Approval resumption failed for task %s", task_id)
+        db.rollback()
         # Do not reset to WAITING: the operation may already have committed.
         task = db.query(Task).filter(Task.id == task_id).first()
         if task and task.status == "APPROVAL_IN_PROGRESS":
@@ -363,6 +376,8 @@ def reject_task(task_id: int, request: Request, db: Session = Depends(get_db)):
             config={"configurable": {"thread_id": str(task_id)}},
         )
     except Exception as exc:
+        logger.exception("Rejection resumption failed for task %s", task_id)
+        db.rollback()
         task = db.query(Task).filter(Task.id == task_id).first()
         if task and task.status == "REJECTION_IN_PROGRESS":
             task.status = "FAILED"

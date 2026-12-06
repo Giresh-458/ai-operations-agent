@@ -1,7 +1,15 @@
+# Rotate container logs so a long-running deployment cannot fill the disk.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   db:
     image: pgvector/pgvector:pg15
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Database password required}
@@ -22,6 +30,7 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "127.0.0.1:8080:8080"
     environment:
@@ -37,6 +46,9 @@ services:
       API_ACCESS_TOKEN: ${API_ACCESS_TOKEN:?API_ACCESS_TOKEN must be set to a random token of at least 32 characters}
       API_ACCESS_TOKENS: ${API_ACCESS_TOKENS:-}
       CORS_ORIGINS: ${CORS_ORIGINS:-https://your-ui-domain.example}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-30}
+      LLM_MAX_RETRIES: ${LLM_MAX_RETRIES:-1}
     depends_on:
       db:
         condition: service_healthy
@@ -46,7 +58,7 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
-    command: ["sh", "-c", "alembic upgrade head && python -m app.main"]
+    command: ["sh", "-c", "alembic upgrade head && exec python -m app.main"]
     networks:
       - internal_network
 
@@ -55,6 +67,7 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "127.0.0.1:8501:8501"
     environment:

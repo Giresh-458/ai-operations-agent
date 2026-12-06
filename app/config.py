@@ -1,4 +1,5 @@
 import os
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
@@ -19,6 +20,15 @@ class Settings(BaseSettings):
     # Optional JSON object mapping bearer tokens to user IDs or {user_id, role} records.
     API_ACCESS_TOKENS: str = os.getenv("API_ACCESS_TOKENS", "")
     CORS_ORIGINS: str = os.getenv("CORS_ORIGINS", "http://localhost:8501,http://127.0.0.1:8501")
+    LOG_LEVEL: str = "INFO"
+    # Bound every provider call so a slow upstream cannot hold a request thread indefinitely.
+    LLM_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0)
+    LLM_MAX_RETRIES: int = Field(default=1, ge=0)
+    # SQLAlchemy pool for application sessions (PostgreSQL only).
+    DB_POOL_SIZE: int = Field(default=5, ge=1)
+    DB_MAX_OVERFLOW: int = Field(default=10, ge=0)
+    # psycopg pool backing the LangGraph checkpointer (PostgreSQL only).
+    CHECKPOINT_POOL_MAX_SIZE: int = Field(default=4, ge=1)
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

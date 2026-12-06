@@ -1,0 +1,19 @@
+# Direct dependencies. Edit this file, then regenerate the pinned lock with:
+#   uv pip compile requirements.in --universal --python-version 3.11 -o requirements.txt
+fastapi==0.165.2
+uvicorn==0.55.0
+langgraph==1.2.25
+langgraph-checkpoint-postgres==3.2.1
+langchain-core==1.9.1
+langchain-openai==1.8.7
+sqlalchemy==2.1.10
+psycopg2-binary==2.9.13
+psycopg[binary,pool]==3.3.9
+pydantic==2.14.4
+pydantic-settings==2.16.4
+python-dotenv==1.2.4
+pgvector==0.5.1
+alembic==1.20.1
+streamlit==1.68.0
+requests==2.34.2
+pandas==3.1.2
