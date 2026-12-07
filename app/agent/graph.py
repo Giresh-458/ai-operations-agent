@@ -106,7 +106,7 @@ def build_graph(checkpointer=None):
     def grading_router(state: AgentState):
         if state.get("is_relevant"):
             return "generate_answer"
-        if state.get("retry_count", 0) < 2:
+        if state.get("retry_count", 0) < settings.MAX_RETRIES:
             return "rewrite_query"
         # If still not relevant after retries, just try to answer anyway or gracefully decline
         return "generate_answer"
@@ -152,9 +152,15 @@ def build_graph(checkpointer=None):
     workflow.add_edge("execute_tool", "check_result")
     
     def retry_router(state: AgentState):
-        # Only retry the read-only order lookup automatically. Retrying mutations
-        # after an ambiguous failure can create duplicate tickets or notifications.
-        if state.get("status") == "ERROR" and state.get("intent") == "CHECK_ORDER":
+        # Only retry the read-only order lookup automatically, and only for transient
+        # errors. Retrying mutations after an ambiguous failure can create duplicate
+        # tickets or notifications; a missing record will not appear on retry.
+        tool_result = state.get("tool_result") or {}
+        if (
+            state.get("status") == "ERROR"
+            and state.get("intent") == "CHECK_ORDER"
+            and tool_result.get("retryable") is True
+        ):
             return "retry"
         return "final_response"
         

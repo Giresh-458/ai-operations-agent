@@ -11,7 +11,8 @@ let pendingIdempotencyRequest = null;
 const nativeFetch = window.fetch.bind(window);
 window.fetch = (input, init = {}) => {
     const headers = new Headers(init.headers || {});
-    if (currentAccessToken) headers.set('Authorization', `Bearer ${currentAccessToken}`);
+    // A caller-supplied token (the separate approver's) takes precedence.
+    if (currentAccessToken && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${currentAccessToken}`);
     return nativeFetch(input, { ...init, headers });
 };
 
@@ -88,6 +89,7 @@ function changeProvider() {
 
     document.getElementById('apiKeyInput').value = '';
     document.getElementById('apiAccessTokenInput').value = '';
+    document.getElementById('approverTokenInput').value = '';
     
     document.getElementById('providerSetupForm').style.display = 'block';
     document.getElementById('providerConnectedState').style.display = 'none';
@@ -113,7 +115,7 @@ function switchTab(tabId) {
     document.querySelectorAll('.tab-content').forEach(t => t.classList.remove('active'));
     document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
     document.getElementById(tabId).classList.add('active');
-    const btn = [...document.querySelectorAll('.tab-btn')].find(b => b.getAttribute('onclick')?.includes(tabId));
+    const btn = [...document.querySelectorAll('.tab-btn')].find(b => b.dataset.arg === tabId);
     if (btn) btn.classList.add('active');
     if (tabId === 'dataTab') refreshDatabaseView();
     if (tabId === 'historyTab') loadTaskHistory();
@@ -269,7 +271,10 @@ async function fetchLogs(taskId) {
 async function approveTask() {
     if (!currentTaskId) return;
     try {
-        const response = await fetch(`/tasks/${currentTaskId}/approve`, {method:'POST'});
+        const approverToken = document.getElementById('approverTokenInput').value.trim();
+        const headers = approverToken ? {'Authorization': `Bearer ${approverToken}`} : {};
+        const response = await fetch(`/tasks/${currentTaskId}/approve`, {method:'POST', headers});
+        document.getElementById('approverTokenInput').value = '';
         if (!response.ok) throw new Error(await response.text());
         const data = await response.json();
         updateUI(data);
@@ -313,15 +318,18 @@ async function refreshDatabaseView() {
         if (!res.ok) throw new Error('Database endpoint unavailable');
         const data = await res.json();
 
-        document.getElementById('ordersCount').textContent = data.orders.length;
-        document.getElementById('ticketsCount').textContent = data.tickets.length;
-        document.getElementById('customersCount').textContent = data.customers.length;
-        document.getElementById('notificationsCount').textContent = data.notifications.length;
+        // Lists hold the newest rows only; totals come from the server-side counts.
+        const counts = data.counts || {};
+        const total = key => counts[key] ?? data[key].length;
+        document.getElementById('ordersCount').textContent = total('orders');
+        document.getElementById('ticketsCount').textContent = total('tickets');
+        document.getElementById('customersCount').textContent = total('customers');
+        document.getElementById('notificationsCount').textContent = total('notifications');
 
-        document.getElementById('dbOrdersCount').textContent = data.orders.length;
-        document.getElementById('dbTicketsCount').textContent = data.tickets.length;
-        document.getElementById('dbCustomersCount').textContent = data.customers.length;
-        document.getElementById('dbNotificationsCount').textContent = data.notifications.length;
+        document.getElementById('dbOrdersCount').textContent = total('orders');
+        document.getElementById('dbTicketsCount').textContent = total('tickets');
+        document.getElementById('dbCustomersCount').textContent = total('customers');
+        document.getElementById('dbNotificationsCount').textContent = total('notifications');
 
         renderRows('ordersTable', data.orders,
             o => `<tr><td>#${escapeHtml(o.id)}</td><td>${escapeHtml(o.customer_id)}</td><td>${statusPill(o.status)}</td></tr>`, 3);
@@ -364,7 +372,7 @@ async function loadTaskHistory() {
                 <td title="${escapeHtml(t.request)}">${escapeHtml(t.request.length > 65 ? t.request.slice(0,65)+'…' : t.request)}</td>
                 <td>${escapeHtml(t.intent || '—')}</td>
                 <td>${statusPill(t.status)}</td>
-                <td><button class="history-action" onclick="openTask(${t.id})">View</button></td>
+                <td><button class="history-action" data-action="openTask" data-arg="${escapeHtml(t.id)}">View</button></td>
             </tr>
         `).join('') : '<tr><td colspan="5" class="empty-state">No tasks yet.</td></tr>';
     } catch (err) { console.error(err); }
@@ -380,6 +388,20 @@ async function openTask(taskId) {
         await fetchLogs(taskId);
     } catch (err) { alert(err.message); }
 }
+
+// Buttons declare their handler with data-action (and an optional data-arg) so the
+// page needs no inline event handlers and can run under a strict CSP.
+const ACTIONS = {
+    switchTab, connectProvider, changeProvider, useExample, executeTask,
+    approveTask, rejectTask, refreshDatabaseView, loadTaskHistory,
+    openTask: id => openTask(Number(id)),
+};
+document.addEventListener('click', event => {
+    const target = event.target.closest('[data-action]');
+    if (!target) return;
+    const handler = ACTIONS[target.dataset.action];
+    if (handler) handler(target.dataset.arg);
+});
 
 window.addEventListener('load', async () => {
     document.getElementById('dashboardGrid').style.display = 'grid';

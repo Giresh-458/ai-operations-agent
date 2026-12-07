@@ -1,0 +1,13 @@
+version: 2
+updates:
+  # Python dependencies are a uv-compiled lock (requirements.txt from requirements.in);
+  # regenerate it with uv rather than through Dependabot. pip-audit in CI flags
+  # known vulnerabilities in the pinned versions.
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"

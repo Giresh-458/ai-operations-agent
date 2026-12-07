@@ -29,6 +29,21 @@ class Settings(BaseSettings):
     DB_MAX_OVERFLOW: int = Field(default=10, ge=0)
     # psycopg pool backing the LangGraph checkpointer (PostgreSQL only).
     CHECKPOINT_POOL_MAX_SIZE: int = Field(default=4, ge=1)
+    # Server-side Groq credential; when empty, Groq requests need a key from the client.
+    GROQ_API_KEY: str = ""
+    # Wall-clock budget for one task run. Provider calls are skipped or shortened so
+    # a task finishes within this budget (keep it below client timeouts).
+    TASK_DEADLINE_SECONDS: float = Field(default=90.0, gt=0)
+    # Separation of duties: by default the identity that created a task cannot
+    # approve or reject it. Enable only for single-operator demos.
+    ALLOW_SELF_APPROVAL: bool = False
+    # Per-identity request limits per minute (0 disables a limit). Counters are
+    # held in process memory, so each worker process enforces its own limit.
+    RATE_LIMIT_PER_MINUTE: int = Field(default=300, ge=0)
+    RATE_LIMIT_TASKS_PER_MINUTE: int = Field(default=60, ge=0)
+    RATE_LIMIT_PROVIDER_VALIDATION_PER_MINUTE: int = Field(default=10, ge=0)
+    # Strict-Transport-Security max-age; set only when the API is served exclusively over HTTPS.
+    HSTS_MAX_AGE_SECONDS: int = Field(default=0, ge=0)
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

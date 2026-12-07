@@ -240,15 +240,25 @@ with tab_agent:
 
         # Human in the loop card
         if requires_human == "WAITING" or status == "WAITING_FOR_APPROVAL":
-            st.warning("⚠️ **Human Approval Required**: Critical operations are paused before database execution.")
+            st.warning("⚠️ **Human Approval Required**: Critical tickets and email changes are paused before database execution.")
+            approver_token = st.text_input(
+                "Approver API token",
+                type="password",
+                help="Approval needs an admin identity other than the one that created the task. "
+                     "Leave empty to use this console's configured token.",
+            )
             col_app, col_rej = st.columns(2)
             with col_app:
                 if st.button("Approve Critical Action", type="primary", width="stretch"):
                     with st.spinner("Processing approval..."):
                         try:
+                            approval_headers = (
+                                {"Authorization": f"Bearer {approver_token.strip()}"} if approver_token.strip() else {}
+                            )
                             app_resp = API_CLIENT.post(
                                 f"{BACKEND_URL}/tasks/{task_id}/approve",
                                 json={"api_key": st.session_state.api_key},
+                                headers=approval_headers,
                                 timeout=REQUEST_TIMEOUT_SECONDS,
                             )
                         except requests.RequestException as exc:
@@ -314,10 +324,11 @@ with tab_agent:
             db_resp = API_CLIENT.get(f"{BACKEND_URL}/database", timeout=5)
             if db_resp.status_code == 200:
                 db_data = db_resp.json()
-                orders_cnt = len(db_data.get("orders", []))
-                tickets_cnt = len(db_data.get("tickets", []))
-                customers_cnt = len(db_data.get("customers", []))
-                notif_cnt = len(db_data.get("notifications", []))
+                counts = db_data.get("counts", {})
+                orders_cnt = counts.get("orders", len(db_data.get("orders", [])))
+                tickets_cnt = counts.get("tickets", len(db_data.get("tickets", [])))
+                customers_cnt = counts.get("customers", len(db_data.get("customers", [])))
+                notif_cnt = counts.get("notifications", len(db_data.get("notifications", [])))
             else:
                 orders_cnt = tickets_cnt = customers_cnt = notif_cnt = "—"
         except Exception:
@@ -383,10 +394,12 @@ with tab_data:
             db_state = db_resp.json()
             
             # Overview Metrics
-            c_cnt = len(db_state.get("customers", []))
-            o_cnt = len(db_state.get("orders", []))
-            t_cnt = len(db_state.get("tickets", []))
-            n_cnt = len(db_state.get("notifications", []))
+            # Lists hold the newest rows only; totals come from the server-side counts.
+            db_counts = db_state.get("counts", {})
+            c_cnt = db_counts.get("customers", len(db_state.get("customers", [])))
+            o_cnt = db_counts.get("orders", len(db_state.get("orders", [])))
+            t_cnt = db_counts.get("tickets", len(db_state.get("tickets", [])))
+            n_cnt = db_counts.get("notifications", len(db_state.get("notifications", [])))
 
             sc1, sc2, sc3, sc4 = st.columns(4)
             with sc1:

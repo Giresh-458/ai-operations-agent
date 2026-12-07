@@ -1,37 +1,21 @@
-import os
-os.environ.setdefault("DATABASE_URL", "sqlite:///./test.db")
-os.environ.setdefault("OPENAI_API_KEY", "mock_key")
-os.environ.setdefault("API_ACCESS_TOKEN", "test-token-for-ci-only-0123456789abcdef")
-os.environ.setdefault("ALLOW_OFFLINE_MODE", "true")
-
 import pytest
 from fastapi.testclient import TestClient
 from app.main import app
-from app.database import Base, engine, SessionLocal
-from scripts.seed_database import seed_data
-from app.models.database_models import Task, SupportTicket, Notification
+from app.database import SessionLocal
+import json
+from app.models.database_models import Task, SupportTicket, Notification, Customer, TaskSensitiveValue
 from app.agent.nodes import validate_request
 from app.config import settings
 from app.api import routes
 
-# We will use the SQLite in-memory for testing, but let's just stick to the configured test db or SQLite.
-# Actually, since sqlalchemy is setup, we can just use the provided DB in settings but it's risky to clear it.
-# For simplicity, we just use the real db assuming it's a test environment, or use the seeded data.
-# The user said "Mock OpenAI API calls where appropriate. Tests should not require a real API call."
-# Our config.py sets OPENAI_API_KEY="mock_key" by default and nodes.py handles it!
+# Environment and database setup live in tests/conftest.py; no test calls a real provider.
 
 client = TestClient(app, headers={"Authorization": "Bearer test-token-for-ci-only-0123456789abcdef"})
 unauthenticated_client = TestClient(app)
 
-@pytest.fixture(scope="session", autouse=True)
-def setup_db():
-    # Reset only the local SQLite test database so repeated test runs are isolated.
-    # PostgreSQL CI uses a fresh disposable service database for each workflow run.
-    if engine.dialect.name == "sqlite":
-        Base.metadata.drop_all(bind=engine)
-    Base.metadata.create_all(bind=engine)
-    seed_data()
-    yield
+
+def ticket_count() -> int:
+    return client.get("/database").json()["counts"]["tickets"]
 
 def test_health():
     response = client.get("/health")
@@ -89,7 +73,7 @@ def test_check_order():
 
 def test_create_ticket_human_approval():
     # "critical" triggers human approval mock logic
-    before_tickets = len(client.get("/database").json()["tickets"])
+    before_tickets = ticket_count()
     response = client.post("/tasks", json={"request": "Create a critical support ticket for customer 101"})
     assert response.status_code == 200
     data = response.json()
@@ -99,7 +83,7 @@ def test_create_ticket_human_approval():
     task_id = data["task_id"]
     
     # No side effect is allowed before approval.
-    assert len(client.get("/database").json()["tickets"]) == before_tickets
+    assert ticket_count() == before_tickets
 
     # Approve it
     approve_res = client.post(f"/tasks/{task_id}/approve")
@@ -107,7 +91,7 @@ def test_create_ticket_human_approval():
     approve_data = approve_res.json()
     assert approve_data["status"] == "COMPLETED"
     assert "ticket_id" in approve_data["result"]
-    after_tickets = len(client.get("/database").json()["tickets"])
+    after_tickets = ticket_count()
     assert after_tickets == before_tickets + 1
 
     duplicate_approval = client.post(f"/tasks/{task_id}/approve")
@@ -117,21 +101,36 @@ def test_update_email():
     response = client.post("/tasks", json={"request": "Update email for customer 101 to example@gmail.com"})
     assert response.status_code == 200
     data = response.json()
-    assert data["status"] == "COMPLETED"
+    # Email changes are an account-takeover vector, so they wait for a human decision.
+    assert data["status"] == "WAITING_FOR_APPROVAL"
     assert data["intent"] == "UPDATE_EMAIL"
-    assert "example@gmail.com" not in data["result"]["message"]
-    assert data["parameters"]["new_email"] == "[REDACTED_EMAIL]"
+    assert "example@gmail.com" not in json.dumps(data)
+    assert data["parameters"]["new_email"] == "e***@gmail.com"
     checkpoint = routes.agent_app.get_state({"configurable": {"thread_id": str(data["task_id"])}})
     assert "example@gmail.com" not in checkpoint.values.get("user_request", "")
-    assert checkpoint.values.get("parameters", {}).get("new_email") == "[REDACTED_EMAIL]"
+    assert checkpoint.values.get("parameters", {}).get("new_email") == "e***@gmail.com"
     db = SessionLocal()
     try:
         stored_task = db.query(Task).filter(Task.id == data["task_id"]).first()
         assert stored_task is not None
         assert "example@gmail.com" not in (stored_task.parameters or "")
+        # Held for the approval only, outside the task row and the checkpoint.
+        held = db.query(TaskSensitiveValue).filter(TaskSensitiveValue.task_id == data["task_id"]).all()
+        assert [(row.name, row.value) for row in held] == [("new_email", "example@gmail.com")]
     finally:
         db.close()
-    
+
+    # The approval runs after the original request finished and its memory was cleared.
+    approved = client.post(f"/tasks/{data['task_id']}/approve")
+    assert approved.status_code == 200
+    assert approved.json()["status"] == "COMPLETED"
+    db = SessionLocal()
+    try:
+        assert db.query(Customer).filter(Customer.id == 101).first().email == "example@gmail.com"
+        assert db.query(TaskSensitiveValue).filter(TaskSensitiveValue.task_id == data["task_id"]).count() == 0
+    finally:
+        db.close()
+
 def test_send_notification():
     response = client.post("/tasks", json={"request": "Send notification to customer 101 say Hello"})
     assert response.status_code == 200
@@ -183,7 +182,7 @@ def test_database_state():
 
 
 def test_rejected_critical_ticket_never_executes():
-    before_tickets = len(client.get("/database").json()["tickets"])
+    before_tickets = ticket_count()
     response = client.post("/tasks", json={"request": "Create a critical support ticket for customer 101"})
     assert response.status_code == 200
     task_id = response.json()["task_id"]
@@ -191,7 +190,7 @@ def test_rejected_critical_ticket_never_executes():
     reject_response = client.post(f"/tasks/{task_id}/reject")
     assert reject_response.status_code == 200
     assert reject_response.json()["status"] == "REJECTED"
-    assert len(client.get("/database").json()["tickets"]) == before_tickets
+    assert ticket_count() == before_tickets
     duplicate_rejection = client.post(f"/tasks/{task_id}/reject")
     assert duplicate_rejection.status_code == 409
 
@@ -365,7 +364,7 @@ def test_approval_restores_transient_provider_key(monkeypatch):
 
 
 def test_idempotency_key_returns_original_task_without_repeating_mutation():
-    before = len(client.get("/database").json()["tickets"])
+    before = ticket_count()
     headers = {"Idempotency-Key": "ticket-retry-0001"}
     payload = {"request": "Create a high priority support ticket for customer 101"}
     first = client.post("/tasks", json=payload, headers=headers)
@@ -373,7 +372,7 @@ def test_idempotency_key_returns_original_task_without_repeating_mutation():
     assert first.status_code == 200
     assert second.status_code == 200
     assert second.json()["task_id"] == first.json()["task_id"]
-    assert len(client.get("/database").json()["tickets"]) == before + 1
+    assert ticket_count() == before + 1
 
 
 def test_idempotency_key_rejects_different_payload():

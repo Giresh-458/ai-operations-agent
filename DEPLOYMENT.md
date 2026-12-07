@@ -4,7 +4,7 @@ This repository is a portfolio/demo application. The controls below reduce commo
 
 ## 1. Security and operational boundaries
 
-- **API authentication:** Operational API routes require a bearer token of at least 32 characters. `API_ACCESS_TOKENS` optionally maps individual tokens to user IDs or `{"user_id":"alice","role":"operator"}` identities. Scoped tokens can only list/read/approve their own tasks; `role=admin` is required for the shared database explorer. `API_ACCESS_TOKEN` is a privileged compatibility/admin token for the built-in UI and must not be distributed to ordinary users. This is manual token management, not OIDC/SSO.
+- **API authentication:** Operational API routes require a bearer token of at least 32 characters. `API_ACCESS_TOKENS` optionally maps individual tokens to user IDs or `{"user_id":"alice","role":"operator"}` identities. Operators see only their own tasks; admins see all tasks. Approval requires an admin identity other than the task's creator (set `ALLOW_SELF_APPROVAL=true` only for a single-operator demo); the creator or an admin may reject. An identity object may include `"expires_at"` (ISO 8601) to retire its token automatically; `role=admin` is required for the shared database explorer. `API_ACCESS_TOKEN` is a privileged compatibility/admin token for the built-in UI and must not be distributed to ordinary users. This is manual token management, not OIDC/SSO.
 - **Secrets:** Never commit `.env`, provider keys, database passwords, or production tokens. User-entered LLM keys are held in process-local memory while a task runs; this is not suitable for multi-worker deployments or a managed secrets service.
 - **Database exposure:** The production Compose file does not publish PostgreSQL's port and keeps services on an internal Docker network.
 - **Transport security:** The Compose ports bind to loopback. Put a reverse proxy with HTTPS in front of the UI/API before remote use.
@@ -72,6 +72,27 @@ The backend and UI define health checks. Confirm both report healthy before rout
 | `LLM_MAX_RETRIES` | `1` | Provider client retries per call. |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | `5` / `10` | SQLAlchemy connection pool (PostgreSQL). Connections are validated before use. |
 | `CHECKPOINT_POOL_MAX_SIZE` | `4` | Connection pool for LangGraph checkpoints. Broken connections (for example after a PostgreSQL restart) are replaced automatically. |
+| `TASK_DEADLINE_SECONDS` | `90` | Wall-clock budget for one task run; provider calls are shortened or skipped to finish in time. Keep it below client timeouts (the Streamlit UI waits 120s). |
+| `ALLOW_SELF_APPROVAL` | `false` | When `false`, a task's creator cannot approve it. The production UI uses the shared `API_ACCESS_TOKEN`, so approvers must enter their own admin token in the approval card. |
+| `GROQ_API_KEY` | empty | Server-side Groq key; when empty, Groq requests need a key from the UI. |
+| `RATE_LIMIT_PER_MINUTE` / `RATE_LIMIT_TASKS_PER_MINUTE` / `RATE_LIMIT_PROVIDER_VALIDATION_PER_MINUTE` | `300` / `60` / `10` | Per-identity limits (0 disables). Counters are per process; the built-in UI shares one identity across all its users. |
+| `HSTS_MAX_AGE_SECONDS` | `0` | Sends `Strict-Transport-Security` when above 0. Enable only when the API is reachable exclusively over HTTPS. |
+
+The API sets `X-Content-Type-Options`, `X-Frame-Options` and `Referrer-Policy` on every response, plus a strict Content-Security-Policy on the static dashboard. The Streamlit UI is served by Streamlit itself; add equivalent headers at the reverse proxy.
+
+### Scheduled maintenance
+
+Run these from cron or another scheduler, for example `docker compose -f docker-compose.prod.yml exec -T web python scripts/maintenance.py ...`:
+
+```bash
+# Every 15 minutes: mark tasks stuck in progress (crash, restart, lost connection) as FAILED.
+python scripts/maintenance.py recover-stuck --older-than-minutes 30
+# Daily: delete finished tasks older than the retention period, with their audit logs,
+# idempotency keys and LangGraph checkpoints. Tasks waiting for approval are kept.
+python scripts/maintenance.py purge --older-than-days 90
+```
+
+Both accept `--dry-run`. Recovered tasks carry a message pointing to the audit log, because an operation may already have been applied before the interruption.
 
 Container logs are rotated by the production Compose file (10 MB x 5 files per service). The application image runs as an unprivileged user (UID 10001).
 
@@ -91,14 +112,14 @@ Do not expose ports 8080 or 8501 directly to the public internet. The Compose fi
 
 ## 4. Before any real-world deployment
 
-Already in place: scoped bearer tokens with per-task ownership, Alembic migrations, request-level idempotency keys, pooled and self-healing database connections, bounded provider calls, structured failure logging, and health/readiness probes. Still required before handling real data:
+Already in place: scoped bearer tokens with per-task ownership, Alembic migrations, request-level idempotency keys, pooled and self-healing database connections, bounded provider calls with a per-task deadline, separation of duties for approvals, per-identity rate limits, security headers, stuck-task recovery and retention purge commands, dependency audits in CI, structured failure logging, and health/readiness probes. Still required before handling real data:
 
 - Replace manually managed bearer tokens with an identity provider (OIDC/SSO) if multiple organisations or many users need access.
 - Move provider credentials to a proper secrets manager and replace process-local key storage.
-- Set up database backups with tested restore drills, retention rules, and monitoring/alerting on the health endpoints and error logs.
-- Define recovery procedures for tasks left in `APPROVAL_IN_PROGRESS` or `FAILED` after an ambiguous failure; mutation tools themselves are not idempotent below the request-level key.
+- Set up database backups with tested restore drills, schedule the maintenance commands, and add monitoring/alerting on the health endpoints and error logs.
+- Decide how operators review tasks marked `FAILED` by `recover-stuck`; mutation tools themselves are not idempotent below the request-level key, so an interrupted operation may already have been applied.
 - Expand adversarial security tests and RAG evaluation datasets; verify groundedness and refusal behavior against a reviewed test set.
 - Review data retention and PII handling before using real customer information.
-- Run dependency/security scans and load tests on the exact deployment image.
+- Scan the built image for OS-level vulnerabilities (CI audits Python dependencies with `pip-audit`) and load-test the exact deployment image.
 
 Do not interpret passing CI smoke tests as proof of production readiness.

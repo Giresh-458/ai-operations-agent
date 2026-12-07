@@ -5,7 +5,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AI Operations Agent | Control Center</title>
     <link rel="stylesheet" href="style.css">
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 </head>
 <body>
 <div class="app-shell">
@@ -26,9 +25,9 @@
     </header>
 
     <nav class="main-tabs">
-        <button class="tab-btn active" onclick="switchTab('agentTab')">🤖 Agent Control</button>
-        <button class="tab-btn" onclick="switchTab('dataTab')">🗄️ Live Data</button>
-        <button class="tab-btn" onclick="switchTab('historyTab')">📋 Task History</button>
+        <button class="tab-btn active" data-action="switchTab" data-arg="agentTab">🤖 Agent Control</button>
+        <button class="tab-btn" data-action="switchTab" data-arg="dataTab">🗄️ Live Data</button>
+        <button class="tab-btn" data-action="switchTab" data-arg="historyTab">📋 Task History</button>
     </nav>
 
     <!-- AGENT TAB -->
@@ -54,7 +53,7 @@
                     <label for="apiKeyInput" style="display:block; margin-bottom: 8px;">API Key</label>
                     <input type="password" id="apiKeyInput" placeholder="Enter your API key" style="padding: 10px; border-radius: 6px; border: 1px solid #ccc; width: 100%; max-width: 300px;">
                 </div>
-                <button class="primary-btn" onclick="connectProvider()">Connect / Start Agent</button>
+                <button class="primary-btn" data-action="connectProvider">Connect / Start Agent</button>
                 <div id="providerError" style="color: #e74c3c; margin-top: 12px; display: none;"></div>
             </div>
             <div id="providerConnectedState" style="display: none; align-items: center; justify-content: space-between;">
@@ -64,7 +63,7 @@
                     <div style="color: #27ae60; font-size: 0.9em; margin-top: 4px;">Status: Connected</div>
                     <div id="providerSuccessMsg" style="color: #27ae60; font-size: 0.9em; margin-top: 2px;"></div>
                 </div>
-                <button class="secondary-btn" onclick="changeProvider()">Change Provider</button>
+                <button class="secondary-btn" data-action="changeProvider">Change Provider</button>
             </div>
         </section>
 
@@ -75,10 +74,10 @@
                 <p>Try a real database-backed request. The panels below make every decision and data change visible to an interviewer.</p>
             </div>
             <div class="quick-actions">
-                <button onclick="useExample('Check the status of order 5003')">Check order</button>
-                <button onclick="useExample('Create a critical support ticket for customer 101 because payment failed')">Critical ticket</button>
-                <button onclick="useExample('Update email for customer 101 to newmail@example.com')">Update email</button>
-                <button onclick="useExample('What is the return policy for lost packages?')">Ask policy question</button>
+                <button data-action="useExample" data-arg="Check the status of order 5003">Check order</button>
+                <button data-action="useExample" data-arg="Create a critical support ticket for customer 101 because payment failed">Critical ticket</button>
+                <button data-action="useExample" data-arg="Update email for customer 101 to newmail@example.com">Update email</button>
+                <button data-action="useExample" data-arg="What is the return policy for lost packages?">Ask policy question</button>
             </div>
         </section>
 
@@ -87,7 +86,7 @@
             <div class="input-group">
                 <input type="text" id="requestInput" value="Check the status of order 5003"
                        placeholder="e.g. Check the status of order 5003">
-                <button class="primary-btn" onclick="executeTask()">Run Agent →</button>
+                <button class="primary-btn" data-action="executeTask">Run Agent →</button>
             </div>
         </section>
 
@@ -143,11 +142,12 @@
                     <div class="approval-icon">⚠️</div>
                     <div>
                         <strong>Human approval required</strong>
-                        <p>Critical operations are paused before database execution.</p>
+                        <p>Critical tickets and email changes are paused before database execution. Approval needs an admin token other than the one that created the task.</p>
+                        <input type="password" id="approverTokenInput" autocomplete="off" placeholder="Approver API token (optional)" style="display:block; padding: 8px; border-radius: 6px; border: 1px solid #ccc; width: 100%; max-width: 300px; margin-top: 8px;">
                     </div>
                     <div class="approval-buttons">
-                        <button class="approve-btn" onclick="approveTask()">Approve</button>
-                        <button class="reject-btn" onclick="rejectTask()">Reject</button>
+                        <button class="approve-btn" data-action="approveTask">Approve</button>
+                        <button class="reject-btn" data-action="rejectTask">Reject</button>
                     </div>
                 </div>
             </div>
@@ -174,7 +174,7 @@
                         <span class="section-kicker">04 · EVIDENCE</span>
                         <h3>📊 Data Impact</h3>
                     </div>
-                    <button class="ghost-btn" onclick="switchTab('dataTab')">Open live database →</button>
+                    <button class="ghost-btn" data-action="switchTab" data-arg="dataTab">Open live database →</button>
                 </div>
                 <div class="impact-grid">
                     <div class="impact-stat"><strong id="ordersCount">—</strong><span>Orders</span></div>
@@ -208,7 +208,7 @@
                 <h2>Live operational data</h2>
                 <p>This is the evidence layer of the demo: records are loaded from the application's database and refresh after agent actions.</p>
             </div>
-            <button class="primary-btn" onclick="refreshDatabaseView()">↻ Refresh</button>
+            <button class="primary-btn" data-action="refreshDatabaseView">↻ Refresh</button>
         </section>
 
         <section class="data-overview">
@@ -269,7 +269,7 @@
                 <h2>Previous agent tasks</h2>
                 <p>A quick interview-friendly view of what the agent has processed.</p>
             </div>
-            <button class="primary-btn" onclick="loadTaskHistory()">↻ Refresh</button>
+            <button class="primary-btn" data-action="loadTaskHistory">↻ Refresh</button>
         </section>
 
         <section class="card history-card">

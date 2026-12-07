@@ -96,18 +96,17 @@ def seed_data():
 
     if missing_articles:
         from app.config import settings
-        from langchain_openai import OpenAIEmbeddings
+        from app.agent.nodes import is_valid_key
+        from app.embeddings import article_embedding_text, build_embedder
 
-        if settings.OPENAI_API_KEY and settings.OPENAI_API_KEY != "mock_key":
+        if is_valid_key(settings.OPENAI_API_KEY):
             try:
-                embeddings = OpenAIEmbeddings(api_key=settings.OPENAI_API_KEY)
+                vectors = build_embedder(settings.OPENAI_API_KEY).embed_documents(
+                    [article_embedding_text(article["title"], article["content"]) for article in missing_articles]
+                )
                 embedded_articles = [
-                    KnowledgeArticle(
-                        title=article["title"],
-                        content=article["content"],
-                        embedding=embeddings.embed_query(article["content"]),
-                    )
-                    for article in missing_articles
+                    KnowledgeArticle(title=article["title"], content=article["content"], embedding=vector)
+                    for article, vector in zip(missing_articles, vectors)
                 ]
                 db.add_all(embedded_articles)
                 db.commit()

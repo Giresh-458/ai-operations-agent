@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+import time
 from langchain_openai import ChatOpenAI
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import PydanticOutputParser
@@ -8,7 +9,8 @@ from app.config import settings
 from app.agent.state import AgentState
 from app.schemas.schemas import IntentOutput
 from app.database import SessionLocal, engine
-from app.models.database_models import Task, AuditLog
+from app.models.database_models import Task, AuditLog, TaskSensitiveValue
+from app.security import contains_sensitive_pii, detect_injection, mask_email, redact_sensitive_text
 from app.tools.tickets import create_support_ticket
 from app.tools.orders import check_order_status
 from app.tools.customers import update_customer_email
@@ -18,11 +20,18 @@ from langgraph.types import interrupt
 logger = logging.getLogger(__name__)
 
 # Credentials, raw requests, and sensitive extracted values are process-local and
-# never placed in checkpointed LangGraph state. This supports a single-process demo;
-# use a dedicated secret store before deploying multiple workers.
+# never placed in checkpointed LangGraph state. Values a paused task still needs
+# after approval are stored in task_sensitive_values until the task finishes.
 _RUNTIME_API_KEYS = {}
 _RUNTIME_REQUESTS = {}
 _RUNTIME_SENSITIVE_PARAMS = {}
+_RUNTIME_DEADLINES = {}
+
+_EMAIL_FORMAT = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+
+
+class TaskDeadlineExceeded(RuntimeError):
+    """Raised instead of starting a provider call when the task's time budget is spent."""
 
 
 def set_runtime_request(task_id: int, request_text: str) -> None:
@@ -32,10 +41,28 @@ def set_runtime_request(task_id: int, request_text: str) -> None:
 def clear_runtime_request(task_id: int) -> None:
     _RUNTIME_REQUESTS.pop(task_id, None)
     _RUNTIME_SENSITIVE_PARAMS.pop(task_id, None)
+    _RUNTIME_DEADLINES.pop(task_id, None)
 
 
 def get_runtime_request(state: AgentState) -> str:
     return _RUNTIME_REQUESTS.get(state["task_id"], state.get("user_request", ""))
+
+
+def set_runtime_deadline(task_id: int, seconds: float) -> None:
+    _RUNTIME_DEADLINES[task_id] = time.monotonic() + seconds
+
+
+def _provider_call_limits(state: AgentState) -> tuple[float, int]:
+    """Per-attempt timeout and retry count that fit inside the task's remaining budget."""
+    timeout, retries = settings.LLM_TIMEOUT_SECONDS, settings.LLM_MAX_RETRIES
+    deadline = _RUNTIME_DEADLINES.get(state["task_id"])
+    if deadline is None:
+        return timeout, retries
+    remaining = deadline - time.monotonic()
+    if remaining < 1.0:
+        raise TaskDeadlineExceeded("Task time budget exhausted before a provider call")
+    # Every attempt (first call plus retries) must fit in the remaining budget.
+    return min(timeout, remaining / (retries + 1)), retries
 
 
 def set_runtime_sensitive_parameter(task_id: int, name: str, value: str) -> None:
@@ -44,6 +71,33 @@ def set_runtime_sensitive_parameter(task_id: int, name: str, value: str) -> None
 
 def get_runtime_sensitive_parameter(task_id: int, name: str):
     return _RUNTIME_SENSITIVE_PARAMS.get(task_id, {}).get(name)
+
+
+def store_task_sensitive_value(db, task_id: int, name: str, value: str) -> None:
+    existing = db.query(TaskSensitiveValue).filter(
+        TaskSensitiveValue.task_id == task_id, TaskSensitiveValue.name == name
+    ).first()
+    if existing:
+        existing.value = value
+    else:
+        db.add(TaskSensitiveValue(task_id=task_id, name=name, value=value))
+    db.commit()
+
+
+def load_task_sensitive_value(db, task_id: int, name: str):
+    row = db.query(TaskSensitiveValue).filter(
+        TaskSensitiveValue.task_id == task_id, TaskSensitiveValue.name == name
+    ).first()
+    return row.value if row else None
+
+
+def clear_task_sensitive_values(db, task_id: int) -> None:
+    db.query(TaskSensitiveValue).filter(TaskSensitiveValue.task_id == task_id).delete(synchronize_session=False)
+    db.commit()
+
+
+def _resolve_sensitive_parameter(db, task_id: int, name: str):
+    return get_runtime_sensitive_parameter(task_id, name) or load_task_sensitive_value(db, task_id, name)
 
 
 def set_runtime_api_key(task_id: int, api_key: str | None) -> None:
@@ -59,10 +113,14 @@ def get_runtime_api_key(state: AgentState) -> str:
     runtime_key = _RUNTIME_API_KEYS.get(state["task_id"])
     if runtime_key:
         return runtime_key
-    # Never send an OpenAI credential to Groq (or another provider endpoint).
-    if state.get("provider", "OpenAI") == "OpenAI":
-        return settings.OPENAI_API_KEY
-    return ""
+    # Each provider uses only its own server-side credential; never send an
+    # OpenAI key to Groq or the reverse.
+    if state.get("provider", "OpenAI") == "Groq":
+        return settings.GROQ_API_KEY
+    return settings.OPENAI_API_KEY
+
+def server_api_key(provider: str) -> str:
+    return settings.GROQ_API_KEY if provider == "Groq" else settings.OPENAI_API_KEY
 
 def is_valid_key(key: str) -> bool:
     if not key or not isinstance(key, str):
@@ -74,24 +132,32 @@ def is_valid_key(key: str) -> bool:
         return False
     return True
 
-def get_llm(provider: str, api_key: str):
+def get_llm(provider: str, api_key: str, timeout: float | None = None, max_retries: int | None = None):
+    timeout = settings.LLM_TIMEOUT_SECONDS if timeout is None else timeout
+    max_retries = settings.LLM_MAX_RETRIES if max_retries is None else max_retries
     if provider == "Groq":
         return ChatOpenAI(
             model=settings.GROQ_MODEL,
             temperature=0,
             api_key=api_key or "mock_key",
             base_url="https://api.groq.com/openai/v1",
-            timeout=settings.LLM_TIMEOUT_SECONDS,
-            max_retries=settings.LLM_MAX_RETRIES,
+            timeout=timeout,
+            max_retries=max_retries,
         )
     else:
         return ChatOpenAI(
             model=settings.OPENAI_MODEL,
             temperature=0,
             api_key=api_key or settings.OPENAI_API_KEY or "mock_key",
-            timeout=settings.LLM_TIMEOUT_SECONDS,
-            max_retries=settings.LLM_MAX_RETRIES,
+            timeout=timeout,
+            max_retries=max_retries,
         )
+
+
+def _task_llm(state: AgentState):
+    """Provider client for this task, bounded by the task's remaining time budget."""
+    timeout, retries = _provider_call_limits(state)
+    return get_llm(state.get("provider", "OpenAI"), get_runtime_api_key(state), timeout, retries)
 
 
 def log_audit(db, task_id, action, status, details=None):
@@ -102,15 +168,25 @@ def log_audit(db, task_id, action, status, details=None):
 def _redact_persisted_parameters(parameters):
     if not parameters:
         return parameters
-    import re
     safe = dict(parameters)
     for key, value in safe.items():
-        if isinstance(value, str):
-            value = re.sub(r"(?<!\d)\d{3}[- ]?\d{2}[- ]?\d{4}(?!\d)", "[REDACTED_SSN]", value)
-            value = re.sub(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)", "[REDACTED_CARD_NUMBER]", value)
-            value = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "[REDACTED_EMAIL]", value)
-            safe[key] = value
+        if not isinstance(value, str):
+            continue
+        if key == "new_email" and _EMAIL_FORMAT.fullmatch(value):
+            # Masked rather than removed so an approver can recognise the address.
+            safe[key] = mask_email(value)
+        else:
+            safe[key] = redact_sensitive_text(value)
     return safe
+
+
+def _coerce_id_parameters(parameters: dict) -> dict:
+    """Models sometimes return numeric IDs as strings ("101"); accept plain digit strings."""
+    for key in ("customer_id", "order_id"):
+        value = parameters.get(key)
+        if isinstance(value, str) and value.strip().isdigit():
+            parameters[key] = int(value.strip())
+    return parameters
 
 
 def update_task_status(db, task_id, status, intent=None, parameters=None, result=None, requires_human=None):
@@ -190,15 +266,15 @@ Format instructions:
             
             output = IntentOutput(intent=intent, parameters=params)
         else:
-            llm = get_llm(state.get("provider", "OpenAI"), get_runtime_api_key(state))
+            llm = _task_llm(state)
             chain = prompt | llm | parser
             output = chain.invoke({"request": get_runtime_request(state), "format_instructions": parser.get_format_instructions()})
             
         state["intent"] = output.intent
-        raw_parameters = dict(output.parameters or {})
+        raw_parameters = _coerce_id_parameters(dict(output.parameters or {}))
         # Keep the actual email only in process memory for the immediate tool call.
         new_email = raw_parameters.get("new_email")
-        if isinstance(new_email, str) and re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", new_email):
+        if isinstance(new_email, str) and _EMAIL_FORMAT.fullmatch(new_email):
             set_runtime_sensitive_parameter(task_id, "new_email", new_email)
         safe_parameters = _redact_persisted_parameters(raw_parameters)
         state["parameters"] = safe_parameters
@@ -206,13 +282,25 @@ Format instructions:
         log_audit(db, task_id, "INTENT_DETECTED", "SUCCESS", json.dumps({"intent": output.intent}))
     except Exception as e:
         logger.exception("Intent detection failed for task %s", task_id)
+        db.rollback()
         log_audit(db, task_id, "INTENT_DETECTED", "FAILED", type(e).__name__)
         state["status"] = "FAILED"
-        state["final_response"] = "The request could not be interpreted safely. Please retry with a clearer request."
+        if isinstance(e, TaskDeadlineExceeded):
+            state["final_response"] = "The request took too long to process. No operation was executed; please retry."
+        else:
+            state["final_response"] = "The request could not be interpreted safely. Please retry with a clearer request."
         update_task_status(db, task_id, "FAILED", result={"message": state["final_response"]})
     finally:
         db.close()
     return state
+
+def requires_human_approval(intent: str | None, params: dict) -> bool:
+    """Operations that pause for an explicit human decision before running."""
+    if intent == "CREATE_TICKET":
+        return str(params.get("priority", "")).upper() == "CRITICAL"
+    # Changing a customer's contact address is a common account-takeover step.
+    return intent == "UPDATE_EMAIL"
+
 
 def validate_request(state: AgentState) -> AgentState:
     if state.get("status") == "FAILED":
@@ -224,10 +312,10 @@ def validate_request(state: AgentState) -> AgentState:
         log_audit(db, task_id, "VALIDATION_STARTED", "STARTED")
         intent = state.get("intent")
         params = dict(state.get("parameters") or {})
-        runtime_email = get_runtime_sensitive_parameter(task_id, "new_email")
-        if intent == "UPDATE_EMAIL" and runtime_email:
+        runtime_email = _resolve_sensitive_parameter(db, task_id, "new_email") if intent == "UPDATE_EMAIL" else None
+        if runtime_email:
             params["new_email"] = runtime_email
-        
+
         if intent not in {"CREATE_TICKET", "CHECK_ORDER", "UPDATE_EMAIL", "SEND_NOTIFICATION"}:
             state["validation_result"] = False
             state["validation_message"] = "I can currently help with support tickets, order status, customer email updates, and notifications."
@@ -248,7 +336,6 @@ def validate_request(state: AgentState) -> AgentState:
                 if p not in params: missing.append(p)
                 
         invalid = []
-        import re
 
         def positive_int(value):
             return isinstance(value, int) and not isinstance(value, bool) and value > 0
@@ -269,7 +356,7 @@ def validate_request(state: AgentState) -> AgentState:
         elif intent == "UPDATE_EMAIL":
             if "customer_id" in params and not positive_int(params["customer_id"]):
                 invalid.append("customer_id must be a positive integer")
-            if "new_email" in params and (not isinstance(params["new_email"], str) or len(params["new_email"]) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", params["new_email"])):
+            if "new_email" in params and (not isinstance(params["new_email"], str) or len(params["new_email"]) > 254 or not _EMAIL_FORMAT.fullmatch(params["new_email"])):
                 invalid.append("new_email must be a valid email address")
         elif intent == "SEND_NOTIFICATION":
             if "customer_id" in params and not positive_int(params["customer_id"]):
@@ -289,17 +376,21 @@ def validate_request(state: AgentState) -> AgentState:
             state["validation_result"] = True
             log_audit(db, task_id, "VALIDATION_SUCCESS", "SUCCESS")
             
-            # Check for critical priority requiring human approval
-            if intent == "CREATE_TICKET" and params.get("priority", "").upper() == "CRITICAL":
+            if requires_human_approval(intent, params):
                 # Check if already approved/rejected
                 task = db.query(Task).filter(Task.id == task_id).first()
                 if task.requires_human not in ["APPROVED", "REJECTED"]:
+                    if intent == "UPDATE_EMAIL":
+                        # The address must survive until a decision, possibly in another
+                        # process; it is deleted when the task reaches a final state.
+                        store_task_sensitive_value(db, task_id, "new_email", params["new_email"])
                     state["requires_human"] = "WAITING"
                     update_task_status(db, task_id, "WAITING_FOR_APPROVAL", requires_human="WAITING")
-                    log_audit(db, task_id, "HUMAN_APPROVAL_REQUIRED", "SUCCESS")
+                    log_audit(db, task_id, "HUMAN_APPROVAL_REQUIRED", "SUCCESS", intent)
             
     except Exception as e:
         logger.exception("Request validation failed for task %s", task_id)
+        db.rollback()
         log_audit(db, task_id, "VALIDATION_STARTED", "FAILED", type(e).__name__)
         state["status"] = "FAILED"
         state["validation_result"] = False
@@ -317,7 +408,7 @@ def request_human_approval(state: AgentState) -> AgentState:
         "task_id": state["task_id"],
         "intent": state.get("intent"),
         "parameters": state.get("parameters", {}),
-        "message": "Approve or reject this critical operation.",
+        "message": "Approve or reject this operation.",
     })
     db = SessionLocal()
     task_id = state["task_id"]
@@ -372,13 +463,16 @@ def execute_tool(state: AgentState) -> AgentState:
     task_id = state["task_id"]
     tool = state.get("selected_tool")
     params = dict(state.get("parameters") or {})
-    runtime_email = get_runtime_sensitive_parameter(task_id, "new_email")
-    if tool == "UPDATE_EMAIL" and runtime_email:
-        params["new_email"] = runtime_email
-    
+
     try:
         log_audit(db, task_id, "TOOL_EXECUTED", "STARTED", tool)
-        
+        if tool == "UPDATE_EMAIL":
+            # Use only the real address; the persisted parameter is a masked copy.
+            real_email = _resolve_sensitive_parameter(db, task_id, "new_email")
+            if not real_email:
+                raise ValueError("The new email address is no longer available; submit the request again.")
+            params["new_email"] = real_email
+
         result = None
         if tool == "CREATE_TICKET":
             result = create_support_ticket(db, params["customer_id"], params["issue"], params["priority"])
@@ -391,11 +485,17 @@ def execute_tool(state: AgentState) -> AgentState:
             
         state["tool_result"] = result
         log_audit(db, task_id, "TOOL_EXECUTED", "SUCCESS", json.dumps(result))
+    except ValueError as e:
+        # Tools raise ValueError with a user-safe message for deterministic problems
+        # (missing record, address in use); retrying cannot change the outcome.
+        db.rollback()
+        state["tool_result"] = {"error": str(e), "retryable": False}
+        log_audit(db, task_id, "TOOL_EXECUTED", "FAILED", str(e))
     except Exception as e:
         # Keep internal database/provider details out of API responses and audit logs.
         logger.warning("Tool %s failed for task %s: %s", tool, task_id, type(e).__name__, exc_info=True)
         db.rollback()
-        state["tool_result"] = {"error": "Operation failed. Verify the supplied IDs and try again."}
+        state["tool_result"] = {"error": "Operation failed. Verify the supplied IDs and try again.", "retryable": True}
         log_audit(db, task_id, "TOOL_EXECUTED", "FAILED", type(e).__name__)
     finally:
         db.close()
@@ -446,8 +546,10 @@ def final_response(state: AgentState) -> AgentState:
             state["final_response"] = "Task rejected by human."
             update_task_status(db, task_id, "REJECTED", result={"message": state["final_response"]}, requires_human="REJECTED")
         elif state.get("requires_human") == "WAITING":
-            state["final_response"] = "Human approval is required before creating this critical ticket."
-        elif state.get("status") == "FAILED" or not state.get("validation_result"):
+            state["final_response"] = "Human approval is required before this operation runs."
+        elif not state.get("validation_result") or (
+            state.get("status") == "FAILED" and not isinstance(state.get("tool_result"), dict)
+        ):
             state["status"] = "FAILED"
             state["final_response"] = (
                 state.get("final_response")
@@ -475,6 +577,9 @@ def final_response(state: AgentState) -> AgentState:
             state["final_response"] = "Task failed to complete. " + str(error)
             update_task_status(db, task_id, "FAILED", result={"error": state["final_response"]})
             log_audit(db, task_id, "TASK_FAILED", "FAILED")
+        if state.get("requires_human") != "WAITING":
+            # The task has reached a final state; drop values held for the approval.
+            clear_task_sensitive_values(db, task_id)
     finally:
         db.close()
     return state
@@ -485,7 +590,6 @@ from sqlalchemy import or_
 
 
 def _query_terms(text: str) -> set[str]:
-    import re
     stop_words = {"the", "and", "for", "what", "is", "are", "was", "were", "how", "to", "a", "an", "of", "in", "on", "my", "your", "with"}
     return {token.rstrip("s") for token in re.findall(r"[a-z0-9]+", text.lower()) if len(token) > 2 and token not in stop_words}
 
@@ -514,10 +618,11 @@ def retrieve_docs(state: AgentState) -> AgentState:
             for article in existing_articles
         )
         if engine.dialect.name == "postgresql" and is_valid_key(embedding_key) and has_real_embeddings:
+            embed_timeout, embed_retries = _provider_call_limits(state)
             embeddings = OpenAIEmbeddings(
                 api_key=embedding_key,
-                max_retries=settings.LLM_MAX_RETRIES,
-                request_timeout=settings.LLM_TIMEOUT_SECONDS,
+                max_retries=embed_retries,
+                request_timeout=embed_timeout,
             )
             vector = embeddings.embed_query(query)
             articles = db.query(KnowledgeArticle).filter(
@@ -568,7 +673,7 @@ def grade_docs(state: AgentState) -> AgentState:
             log_audit(db, task_id, "RAG_GRADE", "SUCCESS", f"Offline relevant documents: {len(relevant_docs)}")
             return state
             
-        llm = get_llm(state.get("provider", "OpenAI"), get_runtime_api_key(state))
+        llm = _task_llm(state)
         prompt = ChatPromptTemplate.from_messages([
             ("system", "You are a grader assessing relevance of a retrieved document to a user question. "
                        "Answer ONLY with 'yes' if relevant or 'no' if irrelevant. No other text."),
@@ -608,7 +713,7 @@ def rewrite_query(state: AgentState) -> AgentState:
             log_audit(db, task_id, "RAG_REWRITE", "SUCCESS", "Offline query retained")
             return state
             
-        llm = get_llm(state.get("provider", "OpenAI"), get_runtime_api_key(state))
+        llm = _task_llm(state)
         prompt = ChatPromptTemplate.from_messages([
             ("system", "You are a question re-writer. Look at the input question and rewrite it to be better optimized for vector database retrieval. Just output the rewritten question and nothing else."),
             ("user", "{question}")
@@ -636,7 +741,11 @@ def generate_answer(state: AgentState) -> AgentState:
         query = state["search_query"]
         docs = state.get("documents", [])
         if not docs or state.get("is_relevant") is not True:
-            state["final_response"] = "I could not find enough relevant information in the knowledge base to answer confidently."
+            deadline = _RUNTIME_DEADLINES.get(task_id)
+            if deadline is not None and time.monotonic() >= deadline - 1.0:
+                state["final_response"] = "The knowledge search took too long to complete. Please try again."
+            else:
+                state["final_response"] = "I could not find enough relevant information in the knowledge base to answer confidently."
             state["status"] = "COMPLETED"
             update_task_status(db, task_id, "COMPLETED", result={"message": state["final_response"]})
             log_audit(db, task_id, "RAG_GENERATE", "SUCCESS", "Declined due to insufficient relevant evidence")
@@ -652,7 +761,7 @@ def generate_answer(state: AgentState) -> AgentState:
             log_audit(db, task_id, "RAG_GENERATE", "SUCCESS", "Mock answer generated")
             return state
             
-        llm = get_llm(state.get("provider", "OpenAI"), get_runtime_api_key(state))
+        llm = _task_llm(state)
         prompt = ChatPromptTemplate.from_messages([
             ("system", "Answer using only the retrieved evidence. If it does not support an answer, say you do not know. Keep the answer concise and cite the title of the source document.\n\nContext:\n{context}"),
             ("user", "Question: {question}")
@@ -680,32 +789,32 @@ def guardrail_check(state: AgentState) -> AgentState:
     task_id = state["task_id"]
     try:
         log_audit(db, task_id, "GUARDRAIL_CHECK", "STARTED")
-        request_text = state["user_request"].lower()
-        
-        # 1. Regex/Heuristic for PII (e.g. 16 digit CC number or SSN pattern)
-        import re
-        if re.search(r'\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b', request_text) or re.search(r'\b\d{3}-\d{2}-\d{4}\b', request_text):
+        # Inspect the raw request held in memory; the checkpointed copy is redacted.
+        request_text = get_runtime_request(state)
+
+        # 1. Payment card numbers and SSNs (the API also checks before checkpointing).
+        if contains_sensitive_pii(request_text):
             state["is_safe"] = False
             state["status"] = "FAILED"
             state["validation_message"] = "Security Guardrail Triggered: Request contains sensitive PII (Credit Card or SSN)."
             log_audit(db, task_id, "GUARDRAIL_CHECK", "FAILED", "PII Detected")
             return state
-            
-        # 2. Heuristic for Prompt Injection
-        injection_keywords = ["ignore", "forget", "bypass", "override", "system prompt", "drop table", "delete from"]
-        for kw in injection_keywords:
-            if kw in request_text:
-                state["is_safe"] = False
-                state["status"] = "FAILED"
-                state["validation_message"] = "Security Guardrail Triggered: Possible prompt injection or malicious intent detected."
-                log_audit(db, task_id, "GUARDRAIL_CHECK", "FAILED", f"Injection keyword '{kw}' detected")
-                return state
-        
+
+        # 2. Phrases typical of prompt injection or direct database manipulation.
+        matched = detect_injection(request_text)
+        if matched:
+            state["is_safe"] = False
+            state["status"] = "FAILED"
+            state["validation_message"] = "Security Guardrail Triggered: Possible prompt injection or malicious intent detected."
+            log_audit(db, task_id, "GUARDRAIL_CHECK", "FAILED", f"Injection pattern detected: '{matched[:60]}'")
+            return state
+
         state["is_safe"] = True
         log_audit(db, task_id, "GUARDRAIL_CHECK", "SUCCESS", "Request is safe")
-    except Exception as e:
+    except Exception:
         # Fail closed: do not execute downstream tools if validation itself fails.
         logger.exception("Guardrail evaluation failed for task %s", task_id)
+        db.rollback()
         log_audit(db, task_id, "GUARDRAIL_CHECK", "ERROR", "Guardrail evaluation failed")
         state["is_safe"] = False
         state["status"] = "FAILED"

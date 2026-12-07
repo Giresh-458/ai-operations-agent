@@ -80,3 +80,14 @@ class TaskOwner(Base):
     task_id = Column(Integer, ForeignKey("tasks.id"), primary_key=True)
     owner_id = Column(String(128), nullable=False, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class TaskSensitiveValue(Base):
+    """A sensitive parameter (such as a new email address) held only while its task
+    waits for a human decision, so an approval can complete in any process.
+    Rows are deleted as soon as the task reaches a final state."""
+    __tablename__ = "task_sensitive_values"
+    task_id = Column(Integer, ForeignKey("tasks.id"), primary_key=True)
+    name = Column(String(64), primary_key=True)
+    value = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)

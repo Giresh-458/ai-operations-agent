@@ -24,6 +24,7 @@ services:
     environment:
       DATABASE_URL: postgresql://postgres:postgres@db:5432/operations_agent
       OPENAI_API_KEY: ${OPENAI_API_KEY}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
       GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
       LANGCHAIN_TRACING_V2: ${LANGCHAIN_TRACING_V2:-false}
@@ -31,6 +32,8 @@ services:
       LANGCHAIN_PROJECT: ${LANGCHAIN_PROJECT:-AIOpsAgent}
       MAX_RETRIES: 2
       ALLOW_OFFLINE_MODE: ${ALLOW_OFFLINE_MODE:-false}
+      # The local console uses one shared token, so it cannot supply a second approver.
+      ALLOW_SELF_APPROVAL: ${ALLOW_SELF_APPROVAL:-true}
       API_ACCESS_TOKEN: ${API_ACCESS_TOKEN}
       API_ACCESS_TOKENS: ${API_ACCESS_TOKENS:-}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8501,http://127.0.0.1:8501}
