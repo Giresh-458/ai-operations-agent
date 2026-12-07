@@ -1,5 +1,5 @@
 # Pinned to an exact Python and Debian release; Dependabot proposes updates.
-FROM python:3.11.18-slim-trixie
+FROM python:3.15.2-slim-trixie
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
