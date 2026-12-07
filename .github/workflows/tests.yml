@@ -41,10 +41,14 @@ jobs:
           only-fixed: true
           output-format: table
       - name: Check shell scripts and Compose service wiring
+        env:
+          POSTGRES_PASSWORD: test-password-for-compose-validation
+          API_ACCESS_TOKEN: test-token-for-ci-only-0123456789abcdef
         run: |
           sh -n deploy/backup.sh
-          docker compose -f docker-compose.prod.yml --profile https config --services | sort | tr '
-' ' ' | grep -q "backup db maintenance proxy ui web"
+          services="$(docker compose -f docker-compose.prod.yml --profile https config --services | sort | xargs)"
+          echo "Services: $services"
+          test "$services" = "backup db maintenance proxy ui web"
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
