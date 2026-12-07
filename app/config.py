@@ -1,4 +1,5 @@
 import os
+from typing import Literal
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -37,8 +38,10 @@ class Settings(BaseSettings):
     # Separation of duties: by default the identity that created a task cannot
     # approve or reject it. Enable only for single-operator demos.
     ALLOW_SELF_APPROVAL: bool = False
-    # Per-identity request limits per minute (0 disables a limit). Counters are
-    # held in process memory, so each worker process enforces its own limit.
+    # Per-identity request limits per minute (0 disables a limit).
+    # RATE_LIMIT_BACKEND "memory" keeps counters in each process; "database"
+    # shares them through the database so all workers enforce one limit.
+    RATE_LIMIT_BACKEND: Literal["memory", "database"] = "memory"
     RATE_LIMIT_PER_MINUTE: int = Field(default=300, ge=0)
     RATE_LIMIT_TASKS_PER_MINUTE: int = Field(default=60, ge=0)
     RATE_LIMIT_PROVIDER_VALIDATION_PER_MINUTE: int = Field(default=10, ge=0)

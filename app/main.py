@@ -23,7 +23,8 @@ import secrets
 import json
 from datetime import datetime, timezone
 from sqlalchemy import text
-from app.rate_limit import rate_limiter
+from starlette.concurrency import run_in_threadpool
+from app.rate_limit import get_rate_limiter
 
 # pgvector is available in PostgreSQL deployments, while SQLite is used by tests.
 if engine.dialect.name == "postgresql":
@@ -176,8 +177,12 @@ async def require_api_token(request: Request, call_next):
     if error is not None:
         return error
 
+    limiter = get_rate_limiter(settings.RATE_LIMIT_BACKEND)
     for bucket, limit in _rate_limit_buckets(request):
-        retry_after = rate_limiter.check(principal["actor_id"], bucket, limit)
+        if limit <= 0:
+            continue
+        # The database backend does blocking I/O; keep it off the event loop.
+        retry_after = await run_in_threadpool(limiter.check, principal["actor_id"], bucket, limit)
         if retry_after is not None:
             return JSONResponse(
                 status_code=429,

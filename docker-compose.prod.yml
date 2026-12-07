@@ -52,6 +52,8 @@ services:
       LLM_MAX_RETRIES: ${LLM_MAX_RETRIES:-1}
       TASK_DEADLINE_SECONDS: ${TASK_DEADLINE_SECONDS:-90}
       ALLOW_SELF_APPROVAL: ${ALLOW_SELF_APPROVAL:-false}
+      # "database" shares rate-limit counters between all workers and replicas.
+      RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-database}
       RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-300}
       RATE_LIMIT_TASKS_PER_MINUTE: ${RATE_LIMIT_TASKS_PER_MINUTE:-60}
       RATE_LIMIT_PROVIDER_VALIDATION_PER_MINUTE: ${RATE_LIMIT_PROVIDER_VALIDATION_PER_MINUTE:-10}
@@ -99,9 +101,96 @@ services:
     networks:
       - internal_network
 
+  # Recovers stuck tasks, expires stale approvals, enforces retention and prunes
+  # rate-limit counters on a schedule. Set a value to 0 to disable that job.
+  maintenance:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    logging: *default-logging
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-operations_agent}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    command:
+      - python
+      - scripts/maintenance.py
+      - schedule
+      - --interval-minutes=${MAINTENANCE_INTERVAL_MINUTES:-15}
+      - --stuck-minutes=${STUCK_TASK_MINUTES:-30}
+      - --approval-expiry-hours=${APPROVAL_EXPIRY_HOURS:-72}
+      - --retention-days=${TASK_RETENTION_DAYS:-90}
+    depends_on:
+      # The web service applies migrations before it reports healthy.
+      web:
+        condition: service_healthy
+    networks:
+      - internal_network
+
+  # Logical pg_dump backups into the "backups" volume. Copy them off the host
+  # as well; a backup on the same disk does not survive losing that disk.
+  backup:
+    image: pgvector/pgvector:pg15
+    restart: unless-stopped
+    init: true
+    logging: *default-logging
+    environment:
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER:-postgres}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB:-operations_agent}
+      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+    entrypoint: ["sh", "/usr/local/bin/backup.sh"]
+    volumes:
+      - ./deploy/backup.sh:/usr/local/bin/backup.sh:ro
+      - backups:/backups
+    healthcheck:
+      # Unhealthy when no backup is newer than one interval plus an hour.
+      test: ["CMD-SHELL", "test -n \"$$(find /backups -maxdepth 1 -name '*.dump' -mmin -$$((BACKUP_INTERVAL_HOURS * 60 + 60)))\""]
+      interval: 5m
+      timeout: 10s
+      retries: 1
+      start_period: 10m
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - internal_network
+
+  # Optional HTTPS entry point: docker compose --profile https ... up -d
+  # Requires UI_DOMAIN and API_DOMAIN pointing at this host.
+  proxy:
+    image: caddy:2.11.9-alpine
+    profiles: ["https"]
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      UI_DOMAIN: ${UI_DOMAIN:-}
+      API_DOMAIN: ${API_DOMAIN:-}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      web:
+        condition: service_healthy
+      ui:
+        condition: service_healthy
+    networks:
+      - internal_network
+
 networks:
   internal_network:
     driver: bridge
 
 volumes:
   pgdata:
+  backups:
+  caddy_data:
+  caddy_config:

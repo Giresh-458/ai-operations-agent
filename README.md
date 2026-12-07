@@ -124,7 +124,7 @@ ai-operations-agent/
 ├── frontend/                      # Static dashboard served at /app
 ├── scripts/
 │   ├── backfill_embeddings.py     # Embed knowledge articles (missing vectors, or --all)
-│   ├── maintenance.py             # Recover stuck tasks; purge old finished tasks
+│   ├── maintenance.py             # Stuck-task recovery, approval expiry, retention, scheduler
 │   ├── run_evals.py               # Deterministic smoke evaluation harness
 │   └── seed_database.py           # Demo data seeding (development only)
 ├── tests/
@@ -133,7 +133,10 @@ ai-operations-agent/
 │   └── test_hardening.py          # Security, approval, retry and maintenance tests
 ├── Dockerfile                     # Container image for API and UI (non-root)
 ├── docker-compose.yml             # Local development stack (db, web, ui)
-├── docker-compose.prod.yml        # Production stack (internal network, health checks, log rotation)
+├── deploy/
+│   ├── Caddyfile                  # Optional HTTPS reverse proxy (Compose profile "https")
+│   └── backup.sh                  # Scheduled pg_dump backups with retention
+├── docker-compose.prod.yml        # Production stack (maintenance, backups, health checks, log rotation)
 ├── requirements.in                # Direct dependencies
 ├── requirements.txt               # Fully pinned lock generated from requirements.in
 ├── streamlit_app.py               # Python Streamlit frontend
@@ -236,5 +239,5 @@ MIT License. Authentication uses manually managed bearer tokens (shared admin to
 - **Authentication boundary:** configure `API_ACCESS_TOKENS` as a JSON object mapping long random bearer tokens to user IDs or identity objects such as `{"user_id":"alice","role":"operator"}`. An identity may also carry `"expires_at"` (ISO 8601) after which its token is refused. In this mode operators see only their own tasks, admins see all tasks, approval needs an admin other than the creator, and the database explorer requires `role="admin"`. `API_ACCESS_TOKEN` remains a privileged compatibility/admin token for the built-in UI—do not distribute it to ordinary users. Tokens are manually managed in deployment secrets; this is not an OIDC/SSO integration, and shared operational customer records are not tenant-isolated. Keep the service behind a private network/reverse proxy.
 - **Notifications are simulated:** records are marked `SIMULATED`; the app does not send email/SMS until a delivery provider is configured.
 - **Semantic retrieval backfill:** after configuring `OPENAI_API_KEY`, run `python scripts/backfill_embeddings.py` to embed existing knowledge articles that were seeded without vectors. This makes API calls and can incur cost. Run retrieval evaluations after backfill.
-- **Reliability controls:** provider calls are bounded by `LLM_TIMEOUT_SECONDS`/`LLM_MAX_RETRIES`; database and checkpoint connections are pooled and replaced after a PostgreSQL restart; if the workflow raises unexpectedly, the task is marked `FAILED` (with a pointer to the audit log) instead of being left in progress, and the error is logged with a traceback. Each task run has a wall-clock budget (`TASK_DEADLINE_SECONDS`, default 90s): provider calls are shortened or skipped so the request finishes in time. Only transient failures of the read-only order lookup are retried; a missing record fails immediately with its real reason. Requests are rate-limited per identity (`RATE_LIMIT_*`), and responses carry security headers (a strict Content-Security-Policy on the dashboard). Run `python scripts/maintenance.py recover-stuck` and `python scripts/maintenance.py purge --older-than-days N` on a schedule to fail interrupted tasks and enforce retention. Dependencies are pinned in `requirements.txt`; edit `requirements.in` and regenerate with `uv pip compile requirements.in --universal --python-version 3.11 -o requirements.txt`.
+- **Reliability controls:** provider calls are bounded by `LLM_TIMEOUT_SECONDS`/`LLM_MAX_RETRIES`; database and checkpoint connections are pooled and replaced after a PostgreSQL restart; if the workflow raises unexpectedly, the task is marked `FAILED` (with a pointer to the audit log) instead of being left in progress, and the error is logged with a traceback. Each task run has a wall-clock budget (`TASK_DEADLINE_SECONDS`, default 90s): provider calls are shortened or skipped so the request finishes in time. Only transient failures of the read-only order lookup are retried; a missing record fails immediately with its real reason. Requests are rate-limited per identity (`RATE_LIMIT_*`; counters shared through the database in production), and responses carry security headers (a strict Content-Security-Policy on the dashboard). The production Compose stack also runs a `maintenance` service (stuck-task recovery, approval expiry after 72h, 90-day retention), daily `pg_dump` backups, and an optional Caddy HTTPS proxy; see [DEPLOYMENT.md](DEPLOYMENT.md). Dependencies are pinned in `requirements.txt`; edit `requirements.in` and regenerate with `uv pip compile requirements.in --universal --python-version 3.11 -o requirements.txt`.
 - **Evaluation scope:** `scripts/run_evals.py` is an offline smoke suite, not a statistically meaningful quality benchmark or production certification. CI does not verify live provider credentials, real email/SMS delivery, multi-worker recovery, or deployment hardening.

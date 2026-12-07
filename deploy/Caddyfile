@@ -1,0 +1,27 @@
+# HTTPS reverse proxy for the production Compose stack (profile "https").
+# Caddy obtains and renews certificates automatically for public domain names
+# that resolve to this host with ports 80 and 443 reachable.
+
+{$UI_DOMAIN} {
+	encode zstd gzip
+	header {
+		# Replace, not duplicate, any header set by the upstream.
+		defer
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+	reverse_proxy ui:8501
+}
+
+{$API_DOMAIN} {
+	encode zstd gzip
+	header {
+		defer
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+	reverse_proxy web:8080
+}

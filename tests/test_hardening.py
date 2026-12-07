@@ -10,7 +10,7 @@ from app.config import settings
 from app.database import SessionLocal
 from app.embeddings import article_embedding_text
 from app.models.database_models import AuditLog, Customer, Task, TaskOwner, TaskSensitiveValue
-from app.rate_limit import rate_limiter
+from app.rate_limit import DatabaseRateLimiter, database_rate_limiter, get_rate_limiter
 from app.security import contains_sensitive_pii, detect_injection, mask_email, redact_sensitive_text
 from scripts import maintenance
 
@@ -240,8 +240,16 @@ def test_numeric_string_ids_from_model_are_accepted():
 
 # --- Rate limiting (item 5) -------------------------------------------------------
 
-def test_task_creation_is_rate_limited(monkeypatch):
-    rate_limiter.reset()
+@pytest.fixture(params=["memory", "database"])
+def rate_limit_backend(request, monkeypatch):
+    monkeypatch.setattr(settings, "RATE_LIMIT_BACKEND", request.param)
+    limiter = get_rate_limiter(request.param)
+    limiter.reset()
+    yield limiter
+    limiter.reset()
+
+
+def test_task_creation_is_rate_limited(monkeypatch, rate_limit_backend):
     monkeypatch.setattr(settings, "RATE_LIMIT_TASKS_PER_MINUTE", 2)
     try:
         for _ in range(2):
@@ -252,11 +260,10 @@ def test_task_creation_is_rate_limited(monkeypatch):
         # Other endpoints have their own budget.
         assert client.get("/tasks").status_code == 200
     finally:
-        rate_limiter.reset()
+        rate_limit_backend.reset()
 
 
-def test_provider_validation_is_rate_limited(monkeypatch):
-    rate_limiter.reset()
+def test_provider_validation_is_rate_limited(monkeypatch, rate_limit_backend):
     monkeypatch.setattr(settings, "RATE_LIMIT_PROVIDER_VALIDATION_PER_MINUTE", 1)
     try:
         # An invalid key is rejected before any provider call, but still counts.
@@ -264,7 +271,73 @@ def test_provider_validation_is_rate_limited(monkeypatch):
         assert client.post("/validate_provider", json=payload).status_code == 400
         assert client.post("/validate_provider", json=payload).status_code == 429
     finally:
-        rate_limiter.reset()
+        rate_limit_backend.reset()
+
+
+class _Clock:
+    def __init__(self, now: float):
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_database_rate_limiter_is_shared_between_instances_and_slides():
+    clock = _Clock(6_000_000.0)  # start of a one-minute window
+    first, second = DatabaseRateLimiter(clock), DatabaseRateLimiter(clock)  # e.g. two workers
+    first.reset()
+    try:
+        assert first.check("alice", "b", 3) is None
+        assert second.check("alice", "b", 3) is None
+        assert first.check("alice", "b", 3) is None
+        retry = second.check("alice", "b", 3)  # the 4th hit across both "workers"
+        assert retry is not None and 0 < retry <= 60
+        assert first.check("bob", "b", 3) is None  # identities are independent
+        assert first.check("alice", "other", 3) is None  # so are buckets
+
+        # 15s into the next window, 75% of the previous window (4 hits = 3.0) still counts.
+        clock.now += 75
+        assert first.check("alice", "b", 3) is not None
+        # 50s in, only 1/6 of it does: 4/6 + 2 hits in this window stays within 3.
+        clock.now += 35
+        assert first.check("alice", "b", 3) is None
+    finally:
+        first.reset()
+
+
+def test_database_rate_limiter_stores_digests_and_prunes_old_windows():
+    clock = _Clock(6_000_000.0)
+    limiter = DatabaseRateLimiter(clock)
+    limiter.reset()
+    try:
+        limiter.check("operator", "b", 10)
+        clock.now += 60
+        limiter.check("operator", "b", 10)
+        clock.now += 60
+        limiter.check("operator", "b", 10)
+        db = SessionLocal()
+        try:
+            from app.models.database_models import RateLimitCounter
+            identities = {row.identity for row in db.query(RateLimitCounter)}
+            assert identities and "operator" not in identities and all(len(i) == 64 for i in identities)
+        finally:
+            db.close()
+        assert limiter.prune() == 1  # the two newest windows are kept
+        assert limiter.prune() == 0
+    finally:
+        limiter.reset()
+
+
+def test_database_rate_limiter_fails_open_when_the_database_errors(monkeypatch):
+    class Broken:
+        def execute(self, *args, **kwargs):
+            raise RuntimeError("database unavailable")
+        def rollback(self):
+            pass
+        def close(self):
+            pass
+    monkeypatch.setattr("app.rate_limit.SessionLocal", lambda: Broken())
+    assert database_rate_limiter.check("alice", "b", 1) is None
 
 
 # --- Security headers and the dashboard (item 6) ----------------------------------
@@ -365,6 +438,59 @@ def test_recover_stuck_marks_only_stale_in_progress_tasks():
     finally:
         db.close()
     assert "TASK_RECOVERED" in _audit_actions(stale)
+
+
+def test_expire_approvals_rejects_only_stale_waiting_tasks():
+    stale = _make_task("WAITING_FOR_APPROVAL", timedelta(hours=100))
+    fresh = _make_task("WAITING_FOR_APPROVAL", timedelta(hours=1))
+    db = SessionLocal()
+    try:
+        db.add(TaskSensitiveValue(task_id=stale, name="new_email", value="held@example.com"))
+        db.commit()
+    finally:
+        db.close()
+
+    assert stale in maintenance.expire_approvals(72, dry_run=True)
+    expired = maintenance.expire_approvals(72, dry_run=False)
+    assert stale in expired and fresh not in expired
+
+    db = SessionLocal()
+    try:
+        statuses = {t.id: (t.status, t.requires_human) for t in db.query(Task).filter(Task.id.in_([stale, fresh]))}
+        assert statuses[stale] == ("REJECTED", "REJECTED")
+        assert statuses[fresh][0] == "WAITING_FOR_APPROVAL"
+        assert db.query(TaskSensitiveValue).filter(TaskSensitiveValue.task_id == stale).count() == 0
+    finally:
+        db.close()
+    assert "APPROVAL_EXPIRED" in _audit_actions(stale)
+    # An expired task can no longer be approved.
+    assert client.post(f"/tasks/{stale}/approve").status_code == 409
+
+
+def test_schedule_runs_every_job_and_survives_a_failing_one(monkeypatch):
+    calls = []
+    monkeypatch.setattr(maintenance, "recover_stuck", lambda *a, **k: calls.append("recover") or [])
+    monkeypatch.setattr(maintenance, "prune_rate_limits", lambda: calls.append("prune") or 0)
+    def failing(*args, **kwargs):
+        calls.append("expire")
+        raise RuntimeError("boom")
+    monkeypatch.setattr(maintenance, "expire_approvals", failing)
+    monkeypatch.setattr(maintenance, "purge", lambda *a, **k: calls.append("purge") or [])
+    sleeps = []
+    maintenance.run_schedule(15, 30, 72, 90, iterations=2, sleep=sleeps.append)
+    # Purge runs at most once a day; the failing job does not stop the loop.
+    assert calls == ["recover", "prune", "expire", "purge", "recover", "prune", "expire"]
+    assert sleeps == [900]
+
+
+def test_schedule_can_disable_expiry_and_purge(monkeypatch):
+    calls = []
+    monkeypatch.setattr(maintenance, "recover_stuck", lambda *a, **k: calls.append("recover") or [])
+    monkeypatch.setattr(maintenance, "prune_rate_limits", lambda: calls.append("prune") or 0)
+    monkeypatch.setattr(maintenance, "expire_approvals", lambda *a, **k: calls.append("expire") or [])
+    monkeypatch.setattr(maintenance, "purge", lambda *a, **k: calls.append("purge") or [])
+    maintenance.run_schedule(15, 30, 0, 0, iterations=1, sleep=lambda s: None)
+    assert calls == ["recover", "prune"]
 
 
 def test_purge_deletes_only_old_finished_tasks_and_their_records():

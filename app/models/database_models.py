@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Text
+from sqlalchemy import BigInteger, Column, Integer, String, DateTime, ForeignKey, Text
 from sqlalchemy.sql import func
 from pgvector.sqlalchemy import Vector
 from app.database import Base
@@ -80,6 +80,15 @@ class TaskOwner(Base):
     task_id = Column(Integer, ForeignKey("tasks.id"), primary_key=True)
     owner_id = Column(String(128), nullable=False, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class RateLimitCounter(Base):
+    """Requests per identity, bucket and one-minute window, for the shared rate limiter."""
+    __tablename__ = "rate_limit_counters"
+    identity = Column(String(64), primary_key=True)  # SHA-256 of the actor id
+    bucket = Column(String(32), primary_key=True)
+    window_start = Column(BigInteger, primary_key=True)  # Unix minute
+    count = Column(Integer, nullable=False)
 
 
 class TaskSensitiveValue(Base):

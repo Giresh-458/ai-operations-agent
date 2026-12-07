@@ -9,6 +9,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# Apply Debian security updates published after the base image was built.
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
+
+# The base image's pip and setuptools (which vendors wheel and jaraco.context)
+# lag behind their security fixes.
+RUN pip install --no-cache-dir --upgrade pip==26.3 setuptools==84.2.1
+
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
