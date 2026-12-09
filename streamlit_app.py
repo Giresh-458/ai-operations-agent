@@ -75,7 +75,7 @@ with st.sidebar:
         api_key_input = st.text_input(
             f"Enter {provider_choice} API Key",
             type="password",
-            placeholder=f"gsk_... or sk-...",
+            placeholder="gsk_... or sk-...",
             value=st.session_state.api_key
         )
 

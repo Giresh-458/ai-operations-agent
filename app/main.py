@@ -6,8 +6,11 @@ from app.config import settings
 _log_level = logging.getLevelName(settings.LOG_LEVEL.strip().upper())
 logging.basicConfig(
     level=_log_level if isinstance(_log_level, int) else logging.INFO,
-    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    format="%(asctime)s %(levelname)s [%(name)s] [%(request_id)s] %(message)s",
 )
+from app.observability import install_request_id_logging, request_context_middleware
+
+install_request_id_logging()
 logger = logging.getLogger("app")
 
 from fastapi import FastAPI, Request
@@ -228,10 +231,15 @@ app.add_middleware(
     allow_origins=[origin.strip() for origin in settings.CORS_ORIGINS.split(",") if origin.strip()],
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
+    allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Request-ID"],
+    # Without this, browser JavaScript cannot read the correlation ID from responses.
+    expose_headers=["X-Request-ID"],
 )
 
 app.include_router(router)
+
+# Registered last so it is the outermost middleware and also tags 401/429 responses.
+app.middleware("http")(request_context_middleware)
 
 
 @app.get("/ready", include_in_schema=True)
@@ -260,4 +268,15 @@ else:
 if __name__ == "__main__":
     import uvicorn
     port = int(os.getenv("PORT", 8080))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    uvicorn.run(
+        app,
+        host="0.0.0.0",
+        port=port,
+        # Behind the Caddy proxy: trust X-Forwarded-* only from the private Docker network.
+        proxy_headers=True,
+        forwarded_allow_ips=os.getenv("FORWARDED_ALLOW_IPS", "127.0.0.1"),
+        # Let in-flight requests finish on SIGTERM before the container is killed.
+        timeout_graceful_shutdown=int(os.getenv("GRACEFUL_SHUTDOWN_SECONDS", "20")),
+        # uvicorn's own access log is replaced by the request-ID aware one in app.observability.
+        access_log=False,
+    )

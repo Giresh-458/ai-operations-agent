@@ -79,6 +79,10 @@ The stack runs `db`, `web` (API), `ui` (Streamlit), `maintenance` (scheduled job
 | `RATE_LIMIT_PER_MINUTE` / `RATE_LIMIT_TASKS_PER_MINUTE` / `RATE_LIMIT_PROVIDER_VALIDATION_PER_MINUTE` | `300` / `60` / `10` | Per-identity limits (0 disables). The built-in UI shares one identity across all its users. |
 | `RATE_LIMIT_BACKEND` | `database` in the production Compose file (`memory` otherwise) | `database` shares counters through PostgreSQL so all workers and replicas enforce one limit; `memory` counts per process. |
 | `HSTS_MAX_AGE_SECONDS` | `0` | Sends `Strict-Transport-Security` from the API when above 0. Enable only when the API is reachable exclusively over HTTPS (the bundled proxy already sends it). |
+| `GRACEFUL_SHUTDOWN_SECONDS` | `20` | On SIGTERM the API stops accepting connections and lets in-flight requests finish for this long. Keep it below the container stop timeout (Docker's default is 10s; raise `stop_grace_period` in Compose if you raise this). |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1` | Proxy addresses whose `X-Forwarded-*` headers uvicorn trusts. Rate limiting is per identity, not per IP, so the default is safe; widen it only if you start using client IPs. |
+
+**Request tracing.** Every response carries an `X-Request-ID` header, and every log line written while serving that request includes the same ID (`[app.access] [<id>] GET /tasks -> 200 in 12.3 ms`). Send your own `X-Request-ID` (8-64 characters of `A-Z a-z 0-9 . _ -`) to correlate with an upstream system; invalid values are replaced. Access logs record the path only, never the query string, and skip `/health` and `/ready`.
 
 The API sets `X-Content-Type-Options`, `X-Frame-Options` and `Referrer-Policy` on every response, plus a strict Content-Security-Policy on the static dashboard. The Streamlit UI is served by Streamlit itself; the bundled proxy adds the same headers and HSTS to it.
 

@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field
-from typing import Optional, Dict, Any, List, Literal
+from typing import Optional, Dict, Any, Literal
 
 class TaskRequest(BaseModel):
     request: Optional[str] = Field(default=None, max_length=4000)
