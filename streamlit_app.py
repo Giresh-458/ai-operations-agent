@@ -211,9 +211,9 @@ with tab_agent:
         st.subheader("AI Decision")
         m_col1, m_col2, m_col3 = st.columns(3)
         with m_col1:
-            st.metric("Detected Intent", intent or "None")
+            st.metric("Detected Intent", intent or "—")
         with m_col2:
-            st.metric("Selected Tool", selected_tool or "None")
+            st.metric("Selected Tool", selected_tool or "—")
         with m_col3:
             st.metric("Task Status", status)
 
