@@ -239,7 +239,11 @@ with tab_agent:
             st.info("4. Database\n\nCommit Change")
 
         # Human in the loop card
-        if requires_human == "WAITING" or status == "WAITING_FOR_APPROVAL":
+        # A rejected, completed or failed task can still report requires_human == "WAITING";
+        # only offer the approval controls while the task is genuinely paused.
+        if status not in ("REJECTED", "COMPLETED", "FAILED") and (
+            requires_human == "WAITING" or status == "WAITING_FOR_APPROVAL"
+        ):
             st.warning("⚠️ **Human Approval Required**: Critical tickets and email changes are paused before database execution.")
             approver_token = st.text_input(
                 "Approver API token",
