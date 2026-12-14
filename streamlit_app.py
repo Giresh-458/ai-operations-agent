@@ -473,6 +473,9 @@ with tab_history:
                     "intent": "Detected Intent",
                     "status": "Execution Status"
                 })
+                # Requests blocked by a guardrail never get an intent; show a dash, not "None".
+                if "Detected Intent" in df_tasks.columns:
+                    df_tasks["Detected Intent"] = df_tasks["Detected Intent"].fillna("—")
                 st.dataframe(df_tasks, width="stretch")
             else:
                 st.info("No tasks recorded yet.")
