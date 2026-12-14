@@ -29,4 +29,8 @@ COPY --chown=appuser:appuser . .
 USER appuser
 
 EXPOSE 8080 8501
-CMD ["python", "-m", "app.main"]
+# Apply database migrations before serving, so hosts that run this image as-is
+# (for example Render) never start new code against an older schema. The
+# migrations are idempotent. If one fails, `&&` stops the container before the
+# server starts and the host keeps serving the previous deployment.
+CMD ["sh", "-c", "alembic upgrade head && exec python -m app.main"]
