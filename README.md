@@ -7,9 +7,11 @@
 [![pgvector](https://img.shields.io/badge/PostgreSQL-pgvector%2015-blue.svg)](https://github.com/pgvector/pgvector)
 [![Evals](https://img.shields.io/badge/Evaluations-smoke%20tests-yellow.svg)]()
 
+**Live demo:** https://ai-operations-agent.streamlit.app/ (hosted on Streamlit Cloud; user-supplied Groq/OpenAI keys are held in session state only).
+
 A stateful AI Operations Automation Agent built with **LangGraph**, **FastAPI**, **Streamlit**, and **PostgreSQL (`pgvector`)**. 
 
-Designed to automate operational workflows, customer support triage, and knowledge retrieval with enterprise safety patterns: **Multi-Provider LLM Routing (Groq & OpenAI)**, **Corrective RAG (CRAG)**, **Pre-Execution Guardrails**, **Human-in-the-Loop (HITL) Approvals**, and **Full-Lifecycle Observability**.
+Designed to automate operational workflows, customer support triage, and knowledge retrieval with production-style safety patterns: **Multi-Provider LLM Routing (Groq & OpenAI)**, **Corrective RAG (CRAG)**, **Pre-Execution Guardrails**, **Human-in-the-Loop (HITL) Approvals**, and **Full-Lifecycle Observability**.
 
 ---
 
